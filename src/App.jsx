@@ -1,148 +1,534 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
-  collection, doc, getDoc, getDocs, onSnapshot, setDoc, updateDoc
+  addDoc,
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  onSnapshot,
+  serverTimestamp,
+  setDoc,
+  updateDoc
 } from 'firebase/firestore';
-import { auth, db, signInPlayer, signInGamemasterWithYouTube, logout } from './firebase';
-import { createRandomizedYouTubePlaylist, extractYouTubeId } from './youtube';
-import { Crown, Disc3, LogOut, Music, Play, Share2, Vote, Youtube } from 'lucide-react';
+import {
+  BarChart3,
+  CheckCircle2,
+  Copy,
+  Crown,
+  Disc3,
+  Eye,
+  Lock,
+  LogOut,
+  Music,
+  Play,
+  Plus,
+  Share2,
+  Sparkles,
+  Trophy,
+  Vote,
+  Youtube,
+  Zap
+} from 'lucide-react';
+import { auth, db, logout, signInGamemasterWithYouTube, signInPlayer } from './firebase';
+import { createRandomizedYouTubePlaylist, extractYouTubeId, shuffleArray } from './youtube';
 
-const SEASON_ID = '2026-season-4';
 const DEFAULT_MAGIC_BOY = { enabled: false, bonusFirst: 3, bonusSecond: 2, bonusThird: 1 };
+const PALETTE = ['#8b5cf6', '#ec4899', '#3b82f6', '#10b981', '#f59e0b', '#06b6d4', '#f97316', '#6366f1', '#14b8a6', '#ef4444', '#a855f7'];
 
-export function getEffectiveScore(round, voterUid, rawScore) {
-  if (typeof rawScore !== 'number') return rawScore;
+function getMagicBoyBonus(round, voterKey, rawScore) {
   const mb = round?.magicBoy;
-  if (!mb?.enabled || voterUid !== round?.promptAuthorUid) return rawScore;
-  if (rawScore === 5) return rawScore + (Number(mb.bonusFirst) || 0);
-  if (rawScore === 3) return rawScore + (Number(mb.bonusSecond) || 0);
-  if (rawScore === 2) return rawScore + (Number(mb.bonusThird) || 0);
-  return rawScore;
+  if (!mb?.enabled || !voterKey || voterKey !== round?.promptAuthorId) return 0;
+  if (rawScore === 5) return Number(mb.bonusFirst) || 0;
+  if (rawScore === 3) return Number(mb.bonusSecond) || 0;
+  if (rawScore === 2) return Number(mb.bonusThird) || 0;
+  return 0;
+}
+
+function getEffectiveScore(round, voterKey, rawScore) {
+  if (typeof rawScore !== 'number' || Number.isNaN(rawScore)) return rawScore;
+  return rawScore + getMagicBoyBonus(round, voterKey, rawScore);
+}
+
+function getHeatStyle(val, min, max) {
+  if (max <= min) return { backgroundColor: 'rgba(16,185,129,0.28)', color: '#d1fae5' };
+  const ratio = (val - min) / (max - min);
+  if (ratio >= 0.8) return { backgroundColor: '#10b981', color: '#022c22' };
+  if (ratio >= 0.6) return { backgroundColor: '#84cc16', color: '#1a2e05' };
+  if (ratio >= 0.4) return { backgroundColor: '#eab308', color: '#422006' };
+  if (ratio >= 0.2) return { backgroundColor: '#f97316', color: '#431407' };
+  return { backgroundColor: '#ef4444', color: '#fff1f2' };
+}
+
+function computeRoundStats(round, ballotsByVoter) {
+  const songTotals = {};
+  (round.songs || []).forEach(s => { songTotals[s.id] = 0; });
+  Object.entries(ballotsByVoter || {}).forEach(([voterKey, b]) => {
+    const scores = b?.scores || b || {};
+    (round.songs || []).forEach(s => {
+      const eff = getEffectiveScore(round, voterKey, scores[s.id]);
+      if (typeof eff === 'number' && !Number.isNaN(eff)) {
+        songTotals[s.id] += eff;
+      }
+    });
+  });
+  const vals = Object.values(songTotals);
+  const maxPts = vals.length ? Math.max(...vals) : 0;
+  const minPts = vals.length ? Math.min(...vals) : 0;
+  const winningSongs = (round.songs || []).filter(s => songTotals[s.id] === maxPts && maxPts > 0);
+  return { songTotals, maxPts, minPts, winningSongs, isTie: winningSongs.length > 1 };
 }
 
 export default function App() {
   const [user, setUser] = useState(null);
+  const [authReady, setAuthReady] = useState(false);
   const [ytToken, setYtToken] = useState(null);
-  const [season, setSeason] = useState(null);
+
+  const [seasons, setSeasons] = useState([]);
+  const [selectedSeasonId, setSelectedSeasonId] = useState('');
   const [rounds, setRounds] = useState([]);
   const [activeTab, setActiveTab] = useState('vote');
-  const [activeRoundId, setActiveRoundId] = useState('round_1');
-  const [myBallot, setMyBallot] = useState({});
-  const [submittedBallot, setSubmittedBallot] = useState(null);
-  const [revealedBallots, setRevealedBallots] = useState({});
-  const [statusMsg, setStatusMsg] = useState('');
+  const [activeRoundId, setActiveRoundId] = useState('');
 
-  useEffect(() => onAuthStateChanged(auth, (u) => setUser(u)), []);
+  // Ballots state
+  const [draftBallot, setDraftBallot] = useState({});
+  const [mySubmittedBallot, setMySubmittedBallot] = useState(null);
+  const [allRevealedBallots, setAllRevealedBallots] = useState({}); // roundId -> { voterKey: ballotDoc }
 
+  // Forms / modals
+  const [showNewSeasonModal, setShowNewSeasonModal] = useState(false);
+  const [newSeasonName, setNewSeasonName] = useState('2026 Season 4');
+  const [newSeasonRounds, setNewSeasonRounds] = useState(11);
+  const [newSeasonPlayers, setNewSeasonPlayers] = useState('GRANITE, PERK, VLAD, WORMWOOD, MANDY, ATHEN, COOL F, SCOTT, MERTS, DANZIG, CAINHURST');
+  const [newPlayerName, setNewPlayerName] = useState('');
+  const [promptIdea, setPromptIdea] = useState('');
+  const [subInputs, setSubInputs] = useState({}); // roundId -> { title, url }
+  const [sdForm, setSdForm] = useState({ roundId: '', p1: '', p2: '' });
+  const [sdSongInput, setSdSongInput] = useState({ title: '', url: '' });
+
+  const [toast, setToast] = useState(null);
+  const [errorBanner, setErrorBanner] = useState('');
+
+  function notify(msg, type = 'info') {
+    setToast({ msg, type });
+    setTimeout(() => setToast(prev => (prev?.msg === msg ? null : prev)), 3500);
+  }
+
+  // 1. Auth listener
+  useEffect(() => onAuthStateChanged(auth, (u) => {
+    setUser(u);
+    setAuthReady(true);
+  }), []);
+
+  // 2. Dynamic Seasons listener (no hardcoded season ID!)
   useEffect(() => {
     if (!user) return;
-    const unsubSeason = onSnapshot(doc(db, 'seasons', SEASON_ID), (snap) => {
-      if (snap.exists()) setSeason({ id: snap.id, ...snap.data() });
-    });
-    const unsubRounds = onSnapshot(collection(db, 'seasons', SEASON_ID, 'rounds'), (snap) => {
-      const list = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => a.number - b.number);
-      setRounds(list);
-      if (list.length && !list.some(r => r.id === activeRoundId)) {
-        const voting = list.find(r => r.status === 'VOTING') || list[0];
-        setActiveRoundId(voting.id);
-      }
-    });
-    return () => { unsubSeason(); unsubRounds(); };
-  }, [user]);
+    setErrorBanner('');
+    return onSnapshot(
+      collection(db, 'seasons'),
+      (snap) => {
+        const list = snap.docs
+          .map(d => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+        setSeasons(list);
+        if (list.length > 0 && (!selectedSeasonId || !list.some(s => s.id === selectedSeasonId))) {
+          setSelectedSeasonId(list[0].id);
+        }
+      },
+      (err) => setErrorBanner(`Firestore error reading seasons: ${err.message}`)
+    );
+  }, [user, selectedSeasonId]);
 
-  const activeRound = rounds.find(r => r.id === activeRoundId);
+  const season = useMemo(() => seasons.find(s => s.id === selectedSeasonId) || null, [seasons, selectedSeasonId]);
+
+  // Identify current player record in this season (linked by uid)
+  const myPlayer = useMemo(() => {
+    if (!season || !user) return null;
+    return (season.players || []).find(p => p.uid === user.uid) || null;
+  }, [season, user]);
+
+  const isGM = Boolean(user && season && (!season.gamemasterUid || season.gamemasterUid === user.uid));
+
+  // 3. Dynamic Rounds listener for selected season
+  useEffect(() => {
+    if (!user || !selectedSeasonId) { setRounds([]); return; }
+    return onSnapshot(
+      collection(db, 'seasons', selectedSeasonId, 'rounds'),
+      (snap) => {
+        const list = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (a.number || 0) - (b.number || 0));
+        setRounds(list);
+        if (list.length > 0 && (!activeRoundId || !list.some(r => r.id === activeRoundId))) {
+          const voting = list.find(r => r.status === 'VOTING') || list[0];
+          setActiveRoundId(voting.id);
+        }
+      },
+      (err) => setErrorBanner(`Firestore error reading rounds: ${err.message}`)
+    );
+  }, [user, selectedSeasonId]);
+
+  const activeRound = useMemo(() => rounds.find(r => r.id === activeRoundId) || rounds[0] || null, [rounds, activeRoundId]);
+
+  // 4. Load my ballot for activeRound + all ballots for REVEALED rounds
+  useEffect(() => {
+    if (!user || !selectedSeasonId || !activeRound) return;
+    getDoc(doc(db, 'seasons', selectedSeasonId, 'rounds', activeRound.id, 'ballots', user.uid))
+      .then((snap) => {
+        if (snap.exists()) {
+          setMySubmittedBallot(snap.data().scores || {});
+        } else {
+          setMySubmittedBallot(null);
+          const init = {};
+          (activeRound.songs || []).forEach(s => {
+            if (s.playerUid === user.uid || (myPlayer && s.playerId === myPlayer.id)) init[s.id] = 'X';
+          });
+          setDraftBallot(init);
+        }
+      })
+      .catch(() => {});
+  }, [user, selectedSeasonId, activeRound?.id, activeRound?.status, myPlayer?.id]);
 
   useEffect(() => {
-    if (!user || !activeRound) return;
-    getDoc(doc(db, 'seasons', SEASON_ID, 'rounds', activeRound.id, 'ballots', user.uid)).then((snap) => {
-      setSubmittedBallot(snap.exists() ? snap.data().scores : null);
+    if (!user || !selectedSeasonId || !rounds.length) return;
+    const revealed = rounds.filter(r => r.status === 'REVEALED');
+    Promise.all(
+      revealed.map(async (r) => {
+        try {
+          const snap = await getDocs(collection(db, 'seasons', selectedSeasonId, 'rounds', r.id, 'ballots'));
+          const map = {};
+          snap.docs.forEach(d => {
+            const data = d.data();
+            map[data.voterPlayerId || d.id] = data;
+          });
+          return [r.id, map];
+        } catch {
+          return [r.id, {}];
+        }
+      })
+    ).then((entries) => {
+      const next = {};
+      entries.forEach(([id, map]) => { next[id] = map; });
+      setAllRevealedBallots(next);
     });
-    if (activeRound.status === 'REVEALED') {
-      getDocs(collection(db, 'seasons', SEASON_ID, 'rounds', activeRound.id, 'ballots')).then((snap) => {
-        const all = {};
-        snap.docs.forEach(d => { all[d.id] = d.data(); });
-        setRevealedBallots(all);
-      });
-    } else {
-      setRevealedBallots({});
-    }
-  }, [user, activeRound?.id, activeRound?.status]);
+  }, [user, selectedSeasonId, rounds]);
 
-  async function handleStartRound(round) {
+  // =========================================================================
+  // ACTIONS
+  // =========================================================================
+  async function handleCreateSeason(e) {
+    e.preventDefault();
+    if (!user || !newSeasonName.trim()) return;
     try {
-      let token = ytToken;
-      if (!token) {
-        const authRes = await signInGamemasterWithYouTube();
-        token = authRes.youtubeAccessToken;
-        setYtToken(token);
+      const names = newSeasonPlayers.split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+      const players = names.map((name, idx) => ({
+        id: name,
+        name,
+        short: name.slice(0, 8),
+        color: PALETTE[idx % PALETTE.length],
+        uid: idx === 0 ? user.uid : null
+      }));
+      if (players.length === 0) {
+        const fallbackName = (user.displayName || 'PLAYER 1').toUpperCase();
+        players.push({ id: fallbackName, name: fallbackName, short: fallbackName.slice(0, 8), color: PALETTE[0], uid: user.uid });
       }
-      setStatusMsg('Creating randomized YouTube & YT Music playlist...');
-      const pl = await createRandomizedYouTubePlaylist({
-        accessToken: token,
-        title: `${season?.name || 'Playlist Game'} — R${round.number}: ${round.title}`,
-        description: `Prompt: ${round.prompt}`,
-        songs: round.songs || []
+      const seasonRef = await addDoc(collection(db, 'seasons'), {
+        name: newSeasonName.trim(),
+        gamemasterUid: user.uid,
+        players,
+        promptQueue: [],
+        createdAt: serverTimestamp()
       });
-      await updateDoc(doc(db, 'seasons', SEASON_ID, 'rounds', round.id), {
+
+      const count = Math.max(1, Math.min(30, Number(newSeasonRounds) || 1));
+      for (let i = 1; i <= count; i++) {
+        const owner = players[(i - 1) % players.length];
+        await setDoc(doc(db, 'seasons', seasonRef.id, 'rounds', `round_${i}`), {
+          number: i,
+          title: `${owner.short}'s Round`,
+          promptAuthorId: owner.id,
+          prompt: `Round ${i} prompt (editable by Gamemaster)`,
+          status: 'OPEN',
+          magicBoy: { ...DEFAULT_MAGIC_BOY },
+          playlistId: null,
+          youtubeUrl: null,
+          ytMusicUrl: null,
+          playlistOrder: [],
+          songs: [],
+          suddenDeath: null
+        });
+      }
+
+      setSelectedSeasonId(seasonRef.id);
+      setShowNewSeasonModal(false);
+      setActiveTab('gm');
+      notify(`Created "${newSeasonName.trim()}" with ${count} rounds!`, 'success');
+    } catch (err) {
+      setErrorBanner(`Failed to create season: ${err.message}`);
+    }
+  }
+
+  async function handleClaimPlayer(playerId) {
+    if (!season || !user) return;
+    const updated = (season.players || []).map(p => {
+      if (p.id === playerId) return { ...p, uid: user.uid, email: user.email };
+      if (p.uid === user.uid) return { ...p, uid: null };
+      return p;
+    });
+    await updateDoc(doc(db, 'seasons', season.id), { players: updated });
+    notify(`Signed in as ${playerId}!`, 'success');
+  }
+
+  async function handleAddPlayer() {
+    const clean = newPlayerName.trim().toUpperCase();
+    if (!clean || !season) return;
+    if ((season.players || []).some(p => p.id === clean)) {
+      notify('Player already in roster.', 'error');
+      return;
+    }
+    const next = [...(season.players || []), {
+      id: clean,
+      name: clean,
+      short: clean.slice(0, 8),
+      color: PALETTE[(season.players?.length || 0) % PALETTE.length],
+      uid: null
+    }];
+    await updateDoc(doc(db, 'seasons', season.id), { players: next });
+    setNewPlayerName('');
+    notify(`Added ${clean} to roster.`, 'success');
+  }
+
+  async function handleSaveSubmission(round) {
+    if (!user || !season || round.status !== 'OPEN') return;
+    const input = subInputs[round.id] || {};
+    const existing = (round.songs || []).find(s => s.playerUid === user.uid || (myPlayer && s.playerId === myPlayer.id));
+    const title = (input.title ?? existing?.title ?? '').trim();
+    const url = (input.url ?? existing?.url ?? '').trim();
+    const videoId = extractYouTubeId(url);
+    if (!title) { notify('Please enter a song title.', 'error'); return; }
+    if (!videoId) { notify('Please paste a valid YouTube or YouTube Music link.', 'error'); return; }
+
+    const playerId = myPlayer?.id || (user.displayName || user.email).toUpperCase();
+    const others = (round.songs || []).filter(s => s.playerUid !== user.uid && s.playerId !== playerId);
+    const nextSongs = [...others, {
+      id: existing?.id || `${round.id}_${user.uid.slice(0, 6)}`,
+      playerId,
+      playerUid: user.uid,
+      title,
+      url,
+      videoId
+    }];
+    await updateDoc(doc(db, 'seasons', season.id, 'rounds', round.id), { songs: nextSongs });
+    notify(`Saved "${title}" for Round ${round.number}!`, 'success');
+  }
+
+  async function handleStartRound(round, skipYouTube = false) {
+    if (!season) return;
+    if ((round.songs || []).length < 2) {
+      notify('Need at least 2 submitted songs before starting a round.', 'error');
+      return;
+    }
+    try {
+      let pl = null;
+      if (!skipYouTube) {
+        let token = ytToken;
+        if (!token) {
+          const authRes = await signInGamemasterWithYouTube();
+          token = authRes.youtubeAccessToken;
+          setYtToken(token);
+        }
+        notify('Creating randomized public YouTube & YT Music playlists...');
+        pl = await createRandomizedYouTubePlaylist({
+          accessToken: token,
+          title: `${season.name} — R${round.number}: ${round.title}`,
+          description: `Prompt: ${round.prompt}`,
+          songs: round.songs || []
+        });
+      } else {
+        const shuffled = shuffleArray(round.songs || []);
+        const ids = shuffled.map(s => s.videoId).filter(Boolean);
+        pl = {
+          playlistId: null,
+          youtubeUrl: ids.length ? `https://www.youtube.com/watch_videos?video_ids=${ids.join(',')}` : null,
+          ytMusicUrl: ids.length ? `https://www.youtube.com/watch_videos?video_ids=${ids.join(',')}` : null,
+          playlistOrder: shuffled.map(s => s.id)
+        };
+      }
+      await updateDoc(doc(db, 'seasons', season.id, 'rounds', round.id), {
         status: 'VOTING',
         playlistId: pl.playlistId,
         youtubeUrl: pl.youtubeUrl,
         ytMusicUrl: pl.ytMusicUrl,
         playlistOrder: pl.playlistOrder
       });
-      setStatusMsg('Round started! Submissions locked and playlists published.');
+      setActiveRoundId(round.id);
+      notify(`Round ${round.number} started! Edits locked & playlists published.`, 'success');
     } catch (err) {
-      setStatusMsg(`Error: ${err.message}`);
+      setErrorBanner(`YouTube playlist error: ${err.message} (You can also use "Start Without YT API" to open voting immediately.)`);
     }
   }
 
   async function handleRevealRound(round) {
-    await updateDoc(doc(db, 'seasons', SEASON_ID, 'rounds', round.id), { status: 'REVEALED' });
-    setStatusMsg(`Round ${round.number} results revealed!`);
+    await updateDoc(doc(db, 'seasons', season.id, 'rounds', round.id), { status: 'REVEALED' });
+    setActiveTab('results');
+    notify(`Round ${round.number} results revealed!`, 'success');
   }
 
-  async function handleUpdateMagicBoy(round, patch) {
-    const next = { ...DEFAULT_MAGIC_BOY, ...(round.magicBoy || {}), ...patch };
-    await updateDoc(doc(db, 'seasons', SEASON_ID, 'rounds', round.id), { magicBoy: next });
+  async function handleUpdateRoundField(round, patch) {
+    await updateDoc(doc(db, 'seasons', season.id, 'rounds', round.id), patch);
   }
 
-  async function handleLaunchSuddenDeath(round, tiedPlayerUids) {
-    await updateDoc(doc(db, 'seasons', SEASON_ID, 'rounds', round.id), {
-      suddenDeath: {
-        roundId: round.id,
-        tiedPlayerUids,
-        submissions: {},
-        votes: {},
-        status: 'SUBMITTING',
-        winnerUid: null,
-        arbiterUsed: false
-      }
+  async function handleAddRound() {
+    if (!season) return;
+    const num = rounds.length + 1;
+    const defaultAuthor = myPlayer?.id || season.players?.[0]?.id || 'GM';
+    await setDoc(doc(db, 'seasons', season.id, 'rounds', `round_${Date.now()}`), {
+      number: num,
+      title: `Round ${num}`,
+      promptAuthorId: defaultAuthor,
+      prompt: 'Enter prompt description...',
+      status: 'OPEN',
+      magicBoy: { ...DEFAULT_MAGIC_BOY },
+      playlistId: null,
+      youtubeUrl: null,
+      ytMusicUrl: null,
+      playlistOrder: [],
+      songs: [],
+      suddenDeath: null
     });
-    setStatusMsg(`Sudden Death tiebreaker attached to Round ${round.number}.`);
+    notify(`Added Round ${num}.`, 'success');
   }
 
   async function handleSubmitBallot() {
-    if (!activeRound || !user) return;
-    await setDoc(doc(db, 'seasons', SEASON_ID, 'rounds', activeRound.id, 'ballots', user.uid), {
+    if (!activeRound || !user || !season) return;
+    const missing = (activeRound.songs || []).filter(s => draftBallot[s.id] === undefined);
+    if (missing.length > 0) {
+      notify(`Score all songs first (${missing.length} remaining).`, 'error');
+      return;
+    }
+    await setDoc(doc(db, 'seasons', season.id, 'rounds', activeRound.id, 'ballots', user.uid), {
       voterUid: user.uid,
-      voterName: user.displayName || user.email,
-      scores: myBallot,
+      voterPlayerId: myPlayer?.id || user.uid,
+      voterName: myPlayer?.name || user.displayName || user.email,
+      scores: draftBallot,
       submittedAt: new Date().toISOString()
     });
-    setSubmittedBallot(myBallot);
-    setStatusMsg('Ballot locked in!');
+    setMySubmittedBallot(draftBallot);
+    notify('Ballot submitted and locked in!', 'success');
+  }
+
+  async function handleLaunchSuddenDeath() {
+    const targetId = sdForm.roundId || activeRound?.id;
+    const p1 = sdForm.p1 || season?.players?.[0]?.id;
+    const p2 = sdForm.p2 || season?.players?.[1]?.id;
+    if (!targetId || !p1 || !p2 || p1 === p2) {
+      notify('Pick a round and two different players.', 'error');
+      return;
+    }
+    await updateDoc(doc(db, 'seasons', season.id, 'rounds', targetId), {
+      suddenDeath: {
+        roundId: targetId,
+        tiedPlayerIds: [p1, p2],
+        submissions: {},
+        votes: {},
+        status: 'SUBMITTING',
+        winnerId: null,
+        arbiterUsed: false
+      }
+    });
+    setActiveRoundId(targetId);
+    setActiveTab('vote');
+    notify(`Sudden Death attached to round (${p1} vs ${p2})!`, 'success');
+  }
+
+  async function handleSubmitSdSong(round) {
+    if (!myPlayer || !sdSongInput.title.trim() || !sdSongInput.url.trim()) {
+      notify('Enter a song title and YouTube URL.', 'error');
+      return;
+    }
+    const sd = { ...round.suddenDeath };
+    sd.submissions = { ...(sd.submissions || {}), [myPlayer.id]: { title: sdSongInput.title.trim(), url: sdSongInput.url.trim() } };
+    if (Object.keys(sd.submissions).length >= 2) sd.status = 'VOTING';
+    await updateDoc(doc(db, 'seasons', season.id, 'rounds', round.id), { suddenDeath: sd });
+    setSdSongInput({ title: '', url: '' });
+    notify('Sudden Death song saved!', 'success');
+  }
+
+  async function handleVoteSd(round, pickPlayerId) {
+    if (!myPlayer) return;
+    const sd = { ...round.suddenDeath };
+    sd.votes = { ...(sd.votes || {}), [myPlayer.id]: pickPlayerId };
+    await updateDoc(doc(db, 'seasons', season.id, 'rounds', round.id), { suddenDeath: sd });
+    notify('Sudden Death vote recorded!', 'success');
+  }
+
+  async function handleResolveSd(round) {
+    const sd = { ...round.suddenDeath };
+    const [p1, p2] = sd.tiedPlayerIds;
+    const v1 = Object.values(sd.votes || {}).filter(v => v === p1).length;
+    const v2 = Object.values(sd.votes || {}).filter(v => v === p2).length;
+    sd.winnerId = v2 > v1 ? p2 : p1;
+    sd.arbiterUsed = v1 === v2;
+    sd.status = 'RESOLVED';
+    await updateDoc(doc(db, 'seasons', season.id, 'rounds', round.id), { suddenDeath: sd });
+    notify(`Sudden Death resolved! Winner: ${sd.winnerId}`, 'success');
+  }
+
+  // Season analytics across all revealed rounds
+  const seasonStandings = useMemo(() => {
+    if (!season) return [];
+    const board = {};
+    (season.players || []).forEach(p => {
+      board[p.id] = { player: p, wins: 0, points: 0, roundsPlayed: 0 };
+    });
+    rounds.filter(r => r.status === 'REVEALED').forEach(r => {
+      const stats = computeRoundStats(r, allRevealedBallots[r.id]);
+      (r.songs || []).forEach(s => {
+        if (!board[s.playerId]) return;
+        board[s.playerId].points += stats.songTotals[s.id] || 0;
+        board[s.playerId].roundsPlayed += 1;
+      });
+      if (stats.winningSongs.length === 1 && board[stats.winningSongs[0].playerId]) {
+        board[stats.winningSongs[0].playerId].wins += 1;
+      } else if (r.suddenDeath?.status === 'RESOLVED' && board[r.suddenDeath.winnerId]) {
+        board[r.suddenDeath.winnerId].wins += 1;
+      }
+    });
+    return Object.values(board).sort((a, b) => b.wins - a.wins || b.points - a.points);
+  }, [season, rounds, allRevealedBallots]);
+
+  function copyDiscordRecap(round) {
+    const stats = computeRoundStats(round, allRevealedBallots[round.id]);
+    const ranked = [...(round.songs || [])].sort((a, b) => (stats.songTotals[b.id] || 0) - (stats.songTotals[a.id] || 0));
+    const lines = [
+      `🎧 **${season?.name} — Round ${round.number}: ${round.title}**`,
+      `> *Prompt (${round.promptAuthorId}):* ${round.prompt}`,
+      ''
+    ];
+    if (round.status === 'REVEALED') {
+      ranked.forEach((s, i) => lines.push(`${i + 1}. **${stats.songTotals[s.id]} pts** — *${s.title}* (${s.playerId})`));
+    } else {
+      lines.push('🗳️ **Voting is OPEN!** Listen to the randomized playlist and submit your ballot.');
+    }
+    if (round.youtubeUrl) lines.push('', `▶️ YouTube: ${round.youtubeUrl}`, `🎵 YouTube Music: ${round.ytMusicUrl}`);
+    navigator.clipboard?.writeText(lines.join('\n')).then(() => notify('Copied Discord recap!', 'success'));
+  }
+
+  // =========================================================================
+  // RENDER STATES
+  // =========================================================================
+  if (!authReady) {
+    return <div className="min-h-screen flex items-center justify-center text-slate-400 text-sm">Loading Playlist Game...</div>;
   }
 
   if (!user) {
     return (
       <div className="min-h-screen flex items-center justify-center p-6">
-        <div className="max-w-md w-full bg-[#111827] border border-[#243047] rounded-2xl p-8 text-center space-y-5">
+        <div className="max-w-md w-full bg-[#111827] border border-[#243047] rounded-2xl p-8 text-center space-y-5 shadow-2xl">
           <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-violet-500 to-fuchsia-500 flex items-center justify-center mx-auto">
             <Disc3 className="w-6 h-6 text-white" />
           </div>
-          <h1 className="text-2xl font-extrabold">Playlist Game</h1>
-          <p className="text-sm text-slate-400">Sign in with Google to submit songs, vote on weekly playlists, and view season analytics.</p>
-          <button onClick={signInPlayer} className="w-full py-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 font-semibold text-sm">
+          <h1 className="text-2xl font-extrabold text-white">Playlist Game</h1>
+          <p className="text-sm text-slate-400">Sign in with Google to submit songs, vote on weekly playlists, and view season standings.</p>
+          <button onClick={signInPlayer} className="w-full py-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold text-sm transition-colors">
             Sign in with Google
           </button>
         </div>
@@ -150,124 +536,558 @@ export default function App() {
     );
   }
 
-  const isGM = !season?.gamemasterUid || season.gamemasterUid === user.uid;
-
   return (
     <div className="min-h-screen flex flex-col">
-      <header className="border-b border-[#243047] bg-[#0b0f19]/90 backdrop-blur px-6 h-16 flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <Disc3 className="w-6 h-6 text-violet-400" />
-          <span className="font-bold text-lg">{season?.name || 'Playlist Game'}</span>
+      {/* Header */}
+      <header className="sticky top-0 z-30 border-b border-[#243047] bg-[#0b0f19]/90 backdrop-blur px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-violet-500 to-fuchsia-500 flex items-center justify-center shrink-0">
+            <Disc3 className="w-4 h-4 text-white" />
+          </div>
+          <span className="font-bold text-base truncate hidden sm:inline">Playlist Game</span>
+          {seasons.length > 0 && (
+            <select
+              value={selectedSeasonId}
+              onChange={(e) => setSelectedSeasonId(e.target.value)}
+              className="bg-[#111827] border border-[#243047] rounded-lg px-2.5 py-1 text-xs font-semibold text-violet-200 focus:outline-none"
+            >
+              {seasons.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          )}
+          <button
+            onClick={() => setShowNewSeasonModal(true)}
+            className="px-2.5 py-1 rounded-lg bg-violet-600/20 hover:bg-violet-600/35 text-violet-300 border border-violet-500/30 text-xs font-semibold flex items-center gap-1 shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" /> New Season
+          </button>
         </div>
-        <div className="flex items-center gap-2">
-          {['vote', 'gm'].map(t => (
-            <button key={t} onClick={() => setActiveTab(t)} className={`px-3 py-1.5 rounded-lg text-sm font-medium ${activeTab === t ? 'bg-violet-600 text-white' : 'text-slate-400 hover:text-white'}`}>
-              {t === 'vote' ? 'Vote & Play' : 'Gamemaster'}
-            </button>
-          ))}
+
+        <div className="flex items-center gap-1.5">
+          {[
+            { id: 'vote', label: 'Vote', icon: Vote },
+            { id: 'submit', label: 'Submit', icon: Music },
+            { id: 'results', label: 'Results', icon: BarChart3 },
+            { id: 'gm', label: 'GM', icon: Crown }
+          ].map(t => {
+            const Icon = t.icon;
+            return (
+              <button
+                key={t.id}
+                onClick={() => setActiveTab(t.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                  activeTab === t.id ? 'bg-violet-600 text-white' : 'text-slate-400 hover:text-white hover:bg-[#1a2335]'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" /> <span className="hidden sm:inline">{t.label}</span>
+              </button>
+            );
+          })}
           <button onClick={logout} className="p-2 rounded-lg text-slate-400 hover:text-white" title="Sign out">
             <LogOut className="w-4 h-4" />
           </button>
         </div>
       </header>
 
-      <main className="max-w-5xl w-full mx-auto p-6 space-y-6">
-        {statusMsg && <div className="p-3 rounded-xl bg-violet-950/60 border border-violet-500/40 text-xs text-violet-200">{statusMsg}</div>}
+      <main className="max-w-6xl w-full mx-auto p-4 sm:p-6 space-y-5 flex-1">
+        {errorBanner && (
+          <div className="p-4 rounded-xl bg-rose-950/60 border border-rose-500/40 text-xs text-rose-200 flex items-center justify-between gap-2">
+            <span>{errorBanner}</span>
+            <button onClick={() => setErrorBanner('')} className="text-rose-300 underline shrink-0">Dismiss</button>
+          </div>
+        )}
 
-        {activeTab === 'vote' && activeRound && (
-          <div className="space-y-4">
-            <div className="p-5 rounded-2xl bg-[#111827] border border-[#243047] flex flex-wrap items-center justify-between gap-4">
-              <div>
-                <h2 className="text-xl font-bold">Round {activeRound.number}: {activeRound.title}</h2>
-                <p className="text-sm text-slate-400">{activeRound.prompt}</p>
-              </div>
-              {activeRound.youtubeUrl && (
-                <div className="flex gap-2">
-                  <a href={activeRound.youtubeUrl} target="_blank" rel="noreferrer" className="px-3 py-2 rounded-xl bg-red-600 text-xs font-semibold flex items-center gap-1.5"><Youtube className="w-4 h-4" /> YouTube</a>
-                  <a href={activeRound.ytMusicUrl} target="_blank" rel="noreferrer" className="px-3 py-2 rounded-xl bg-[#1a2335] border border-[#243047] text-xs font-semibold flex items-center gap-1.5"><Music className="w-4 h-4 text-rose-400" /> YT Music</a>
+        {/* Empty State: No Seasons Yet */}
+        {seasons.length === 0 ? (
+          <div className="max-w-lg mx-auto my-12 p-8 rounded-2xl bg-[#111827] border border-[#243047] text-center space-y-4">
+            <Crown className="w-10 h-10 text-amber-400 mx-auto" />
+            <h2 className="text-xl font-extrabold text-white">Welcome to Playlist Game!</h2>
+            <p className="text-sm text-slate-400">
+              Your Firestore database is connected and ready. Create your first season right here—you’ll be assigned as Gamemaster automatically.
+            </p>
+            <button
+              onClick={() => setShowNewSeasonModal(true)}
+              className="px-5 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-sm font-semibold inline-flex items-center gap-2"
+            >
+              <Plus className="w-4 h-4" /> Create First Season
+            </button>
+          </div>
+        ) : (
+          <>
+            {/* Player Identity Claim Banner (if user signed in with Google but hasn't picked their roster name yet) */}
+            {season && !myPlayer && (
+              <div className="p-4 rounded-2xl bg-violet-950/40 border border-violet-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <p className="font-bold text-sm text-violet-100">Who are you in {season.name}?</p>
+                  <p className="text-xs text-violet-300/80">Click your name once to link it to your Google account ({user.email}).</p>
                 </div>
-              )}
-            </div>
-
-            {submittedBallot ? (
-              <div className="p-4 rounded-xl bg-emerald-950/40 border border-emerald-500/40 text-sm text-emerald-200">
-                You have already submitted your ballot for this round.
+                <div className="flex flex-wrap gap-1.5">
+                  {(season.players || []).filter(p => !p.uid).map(p => (
+                    <button key={p.id} onClick={() => handleClaimPlayer(p.id)} className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold">
+                      {p.name}
+                    </button>
+                  ))}
+                </div>
               </div>
-            ) : activeRound.status === 'VOTING' && (
-              <button onClick={handleSubmitBallot} className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold">
-                Submit Ballot
-              </button>
             )}
 
-            <div className="space-y-2.5">
-              {(activeRound.songs || []).map((song) => {
-                const isOwn = song.playerUid === user.uid;
-                const score = (submittedBallot || myBallot)[song.id];
-                const vid = song.videoId || extractYouTubeId(song.url);
-                return (
-                  <div key={song.id} className="p-3.5 rounded-xl bg-[#111827] border border-[#243047] flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-3 min-w-0">
-                      {vid && <img src={`https://i.ytimg.com/vi/${vid}/hqdefault.jpg`} alt={song.title} className="w-16 h-10 object-cover rounded-lg" />}
-                      <a href={song.url} target="_blank" rel="noreferrer" className="font-semibold text-sm hover:text-violet-300 truncate">{song.title}</a>
-                    </div>
-                    <div className="flex gap-1.5">
-                      {isOwn ? <span className="px-3 py-1 rounded-lg bg-violet-500/20 text-violet-300 text-xs font-bold">X (Own)</span> : [5,3,2,1,0].map(pts => (
-                        <button
-                          key={pts}
-                          disabled={Boolean(submittedBallot) || activeRound.status !== 'VOTING'}
-                          onClick={() => setMyBallot(prev => ({ ...prev, [song.id]: pts }))}
-                          className={`w-8 h-8 rounded-lg text-xs font-bold border ${score === pts ? 'bg-violet-600 border-violet-400 text-white' : 'bg-[#1a2335] border-[#243047] text-slate-300'}`}
-                        >{pts}</button>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
+            {/* TAB 1: VOTE & PLAY */}
+            {activeTab === 'vote' && activeRound && (
+              <div className="space-y-4">
+                <div className="flex gap-2 overflow-x-auto pb-1">
+                  {rounds.map(r => (
+                    <button
+                      key={r.id}
+                      onClick={() => setActiveRoundId(r.id)}
+                      className={`shrink-0 px-3 py-1.5 rounded-xl text-xs font-semibold border flex items-center gap-1.5 ${
+                        r.id === activeRound.id ? 'bg-violet-600/20 border-violet-500 text-violet-100' : 'bg-[#111827] border-[#243047] text-slate-400'
+                      }`}
+                    >
+                      <span className={`w-2 h-2 rounded-full ${r.status === 'VOTING' ? 'bg-emerald-400' : r.status === 'REVEALED' ? 'bg-violet-400' : 'bg-slate-500'}`} />
+                      R{r.number}: {r.title}
+                      {r.suddenDeath && <span className="text-amber-400">⚡</span>}
+                    </button>
+                  ))}
+                </div>
 
-        {activeTab === 'gm' && isGM && (
-          <div className="space-y-3">
-            <h2 className="text-xl font-bold flex items-center gap-2"><Crown className="w-5 h-5 text-amber-400" /> Gamemaster Controls</h2>
-            {rounds.map(r => (
-              <div key={r.id} className="p-4 rounded-xl bg-[#111827] border border-[#243047] flex items-center justify-between gap-3">
-                <div className="space-y-1.5">
-                  <p className="font-semibold text-sm">R{r.number}: {r.title} ({r.status})</p>
-                  <p className="text-xs text-slate-400">{r.prompt}</p>
-                  <div className="flex flex-wrap items-center gap-2 text-xs pt-1">
-                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(r.magicBoy?.enabled)}
-                        onChange={(e) => handleUpdateMagicBoy(r, { enabled: e.target.checked })}
-                      />
-                      <span className="text-fuchsia-300 font-semibold">Magic Boy</span>
-                    </label>
-                    {r.magicBoy?.enabled && (
-                      <>
-                        <label className="flex items-center gap-1">1st +<input type="number" min="0" value={r.magicBoy.bonusFirst ?? 3} onChange={(e) => handleUpdateMagicBoy(r, { bonusFirst: Number(e.target.value) || 0 })} className="w-12 px-1 py-0.5 rounded bg-[#0b0f19] border border-[#243047] text-center" /></label>
-                        <label className="flex items-center gap-1">2nd +<input type="number" min="0" value={r.magicBoy.bonusSecond ?? 2} onChange={(e) => handleUpdateMagicBoy(r, { bonusSecond: Number(e.target.value) || 0 })} className="w-12 px-1 py-0.5 rounded bg-[#0b0f19] border border-[#243047] text-center" /></label>
-                        <label className="flex items-center gap-1">3rd +<input type="number" min="0" value={r.magicBoy.bonusThird ?? 1} onChange={(e) => handleUpdateMagicBoy(r, { bonusThird: Number(e.target.value) || 0 })} className="w-12 px-1 py-0.5 rounded bg-[#0b0f19] border border-[#243047] text-center" /></label>
-                      </>
+                <div className="p-5 rounded-2xl bg-[#111827] border border-[#243047] flex flex-wrap items-start justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-bold uppercase bg-violet-500/20 text-violet-300">{activeRound.status}</span>
+                      <span className="text-xs text-slate-400">Prompt by <strong className="text-slate-200">{activeRound.promptAuthorId}</strong></span>
+                      {activeRound.magicBoy?.enabled && (
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/30">
+                          ✨ Magic Boy (+{activeRound.magicBoy.bonusFirst}/+{activeRound.magicBoy.bonusSecond}/+{activeRound.magicBoy.bonusThird})
+                        </span>
+                      )}
+                    </div>
+                    <h2 className="text-xl font-extrabold text-white">Round {activeRound.number}: {activeRound.title}</h2>
+                    <p className="text-sm text-slate-300">{activeRound.prompt}</p>
+                  </div>
+                  {activeRound.youtubeUrl && (
+                    <div className="flex gap-2">
+                      <a href={activeRound.youtubeUrl} target="_blank" rel="noreferrer" className="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-semibold flex items-center gap-1.5">
+                        <Youtube className="w-4 h-4" /> YouTube
+                      </a>
+                      <a href={activeRound.ytMusicUrl} target="_blank" rel="noreferrer" className="px-3.5 py-2 rounded-xl bg-[#1a2335] border border-[#243047] text-white text-xs font-semibold flex items-center gap-1.5">
+                        <Music className="w-4 h-4 text-rose-400" /> YT Music
+                      </a>
+                      <button onClick={() => copyDiscordRecap(activeRound)} className="px-3 py-2 rounded-xl bg-[#1a2335] border border-[#243047] text-slate-300 hover:text-white text-xs">
+                        <Copy className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Sudden Death Card for this Round */}
+                {activeRound.suddenDeath && (
+                  <div className="p-4 rounded-2xl bg-amber-950/30 border border-amber-500/40 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-sm text-amber-200 flex items-center gap-2">
+                        <Zap className="w-4 h-4 text-amber-400" /> Round {activeRound.number} Sudden Death ({activeRound.suddenDeath.tiedPlayerIds.join(' vs ')})
+                      </span>
+                      <span className="text-xs font-semibold text-amber-300">{activeRound.suddenDeath.status}</span>
+                    </div>
+                    {activeRound.suddenDeath.status === 'SUBMITTING' && myPlayer && activeRound.suddenDeath.tiedPlayerIds.includes(myPlayer.id) && (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <input value={sdSongInput.title} onChange={e => setSdSongInput(p => ({ ...p, title: e.target.value }))} placeholder="Song Title" className="px-3 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs" />
+                        <input value={sdSongInput.url} onChange={e => setSdSongInput(p => ({ ...p, url: e.target.value }))} placeholder="YouTube URL" className="px-3 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs" />
+                        <button onClick={() => handleSubmitSdSong(activeRound)} className="px-3 py-2 rounded-xl bg-amber-500 text-amber-950 font-bold text-xs">Submit Tiebreaker Song</button>
+                      </div>
+                    )}
+                    {activeRound.suddenDeath.status === 'VOTING' && myPlayer && !activeRound.suddenDeath.tiedPlayerIds.includes(myPlayer.id) && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {activeRound.suddenDeath.tiedPlayerIds.map(pid => {
+                          const sub = activeRound.suddenDeath.submissions?.[pid];
+                          const picked = activeRound.suddenDeath.votes?.[myPlayer.id] === pid;
+                          return (
+                            <div key={pid} className="p-3 rounded-xl bg-[#0b0f19] border border-[#243047] flex items-center justify-between gap-2">
+                              <a href={sub?.url} target="_blank" rel="noreferrer" className="text-xs font-semibold text-white hover:underline truncate">{sub?.title}</a>
+                              <button onClick={() => handleVoteSd(activeRound, pid)} className={`px-3 py-1.5 rounded-lg text-xs font-bold ${picked ? 'bg-amber-500 text-amber-950' : 'bg-violet-600 text-white'}`}>
+                                {picked ? 'Voted' : 'Vote'}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {activeRound.suddenDeath.status === 'RESOLVED' && (
+                      <p className="text-sm font-bold text-emerald-300">🏆 Sudden Death Winner: {activeRound.suddenDeath.winnerId}</p>
                     )}
                   </div>
+                )}
+
+                {mySubmittedBallot ? (
+                  <div className="p-4 rounded-xl bg-emerald-950/40 border border-emerald-500/40 text-sm text-emerald-200 flex items-center gap-2">
+                    <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+                    <span>You've already submitted your ballot for this round. Your locked scores are shown below.</span>
+                  </div>
+                ) : activeRound.status === 'VOTING' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 p-3.5 rounded-xl bg-[#111827] border border-[#243047]">
+                    <span className="text-xs text-slate-400">5 = 1st • 3 = 2nd • 2 = 3rd • 1 = Others • 0 = Heard Before • X = Own</span>
+                    <div className="flex gap-2">
+                      <button
+                        onClick={() => {
+                          const next = { ...draftBallot };
+                          (activeRound.songs || []).forEach(s => {
+                            if (next[s.id] === undefined) next[s.id] = (s.playerUid === user.uid || s.playerId === myPlayer?.id) ? 'X' : 1;
+                          });
+                          setDraftBallot(next);
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[#1a2335] border border-[#243047] text-xs font-semibold text-slate-200"
+                      >
+                        Fill Remaining with 1 pt
+                      </button>
+                      <button onClick={handleSubmitBallot} className="px-4 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold">
+                        Submit Ballot
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-2.5">
+                  {((activeRound.playlistOrder?.length ? activeRound.playlistOrder.map(id => (activeRound.songs || []).find(s => s.id === id)).filter(Boolean) : activeRound.songs) || []).map((song, idx) => {
+                    const isOwn = song.playerUid === user.uid || (myPlayer && song.playerId === myPlayer.id);
+                    const score = (mySubmittedBallot || draftBallot)[song.id];
+                    const vid = song.videoId || extractYouTubeId(song.url);
+                    const canEdit = activeRound.status === 'VOTING' && !mySubmittedBallot && !isOwn;
+                    return (
+                      <div key={song.id} className={`p-3.5 rounded-xl bg-[#111827] border ${isOwn ? 'border-violet-500/40' : 'border-[#243047]'} flex flex-col sm:flex-row sm:items-center justify-between gap-3`}>
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span className="text-xs font-bold text-slate-500 w-5">{idx + 1}</span>
+                          {vid && <img src={`https://i.ytimg.com/vi/${vid}/hqdefault.jpg`} alt={song.title} className="w-16 h-10 object-cover rounded-lg shrink-0" />}
+                          <div className="min-w-0">
+                            <a href={song.url} target="_blank" rel="noreferrer" className="font-semibold text-sm text-white hover:text-violet-300 truncate block">{song.title}</a>
+                            <p className="text-xs text-slate-400">
+                              {activeRound.status === 'REVEALED' ? `Submitted by ${song.playerId}` : isOwn ? 'Your submission (locked to X)' : 'Submitter hidden until reveal'}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex gap-1.5 shrink-0">
+                          {isOwn ? (
+                            <span className="px-3 py-1.5 rounded-lg bg-violet-500/20 text-violet-300 text-xs font-bold">X (Own)</span>
+                          ) : activeRound.status === 'OPEN' ? (
+                            <span className="text-xs text-slate-500">Awaiting start</span>
+                          ) : [5, 3, 2, 1, 0].map(pts => {
+                            const bonus = getMagicBoyBonus(activeRound, myPlayer?.id, pts);
+                            const active = score === pts;
+                            return (
+                              <button
+                                key={pts}
+                                disabled={!canEdit}
+                                onClick={() => {
+                                  setDraftBallot(prev => {
+                                    const next = { ...prev };
+                                    if ([5, 3, 2].includes(pts)) {
+                                      Object.keys(next).forEach(k => { if (k !== song.id && next[k] === pts) delete next[k]; });
+                                    }
+                                    next[song.id] = pts;
+                                    return next;
+                                  });
+                                }}
+                                className={`${bonus > 0 ? 'w-11' : 'w-9'} h-9 rounded-lg text-xs font-bold border flex flex-col items-center justify-center leading-none ${
+                                  active ? 'bg-violet-600 border-violet-400 text-white' : 'bg-[#1a2335] border-[#243047] text-slate-300'
+                                }`}
+                              >
+                                <span>{bonus > 0 ? pts + bonus : pts}</span>
+                                {bonus > 0 && <span className="text-[9px] opacity-80">+{bonus}</span>}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
-                {r.status === 'OPEN' && (
-                  <button onClick={() => handleStartRound(r)} className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold flex items-center gap-1.5">
-                    <Play className="w-3.5 h-3.5" /> Start Round &amp; Create Playlists
-                  </button>
-                )}
-                {r.status === 'VOTING' && (
-                  <button onClick={() => handleRevealRound(r)} className="px-3.5 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold">
-                    Reveal Results
-                  </button>
-                )}
               </div>
-            ))}
-          </div>
+            )}
+
+            {/* TAB 2: SUBMISSIONS */}
+            {activeTab === 'submit' && (
+              <div className="space-y-3">
+                <h2 className="text-xl font-extrabold text-white">Your Season Submissions</h2>
+                {rounds.map(r => {
+                  const existing = (r.songs || []).find(s => s.playerUid === user.uid || (myPlayer && s.playerId === myPlayer.id));
+                  const val = subInputs[r.id] || { title: existing?.title || '', url: existing?.url || '' };
+                  const vid = extractYouTubeId(val.url);
+                  const locked = r.status !== 'OPEN';
+                  return (
+                    <div key={r.id} className="p-4 rounded-2xl bg-[#111827] border border-[#243047] flex flex-col lg:flex-row lg:items-center gap-3">
+                      <div className="lg:w-1/3">
+                        <p className="text-xs font-bold text-violet-400">ROUND {r.number} • {r.status}</p>
+                        <p className="font-bold text-sm text-white">{r.title}</p>
+                        <p className="text-xs text-slate-400">{r.prompt}</p>
+                      </div>
+                      <div className="flex-1 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                        {vid && <img src={`https://i.ytimg.com/vi/${vid}/hqdefault.jpg`} alt="thumb" className="w-16 h-10 object-cover rounded-lg shrink-0 hidden sm:block" />}
+                        {locked ? (
+                          <div className="flex-1 p-2.5 rounded-xl bg-[#0b0f19] border border-[#243047] flex items-center justify-between text-xs">
+                            <span>{existing ? existing.title : 'No song submitted'}</span>
+                            <Lock className="w-4 h-4 text-slate-500" />
+                          </div>
+                        ) : (
+                          <>
+                            <input
+                              value={val.title}
+                              onChange={e => setSubInputs(p => ({ ...p, [r.id]: { ...val, title: e.target.value } }))}
+                              placeholder="Song Title"
+                              className="flex-1 px-3 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs text-white"
+                            />
+                            <input
+                              value={val.url}
+                              onChange={e => setSubInputs(p => ({ ...p, [r.id]: { ...val, url: e.target.value } }))}
+                              placeholder="YouTube or YT Music URL"
+                              className="flex-1 px-3 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs text-white"
+                            />
+                            <button onClick={() => handleSaveSubmission(r)} className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold">
+                              {existing ? 'Update' : 'Save'}
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* TAB 3: RESULTS & STATS */}
+            {activeTab === 'results' && (
+              <div className="space-y-6">
+                <div className="rounded-2xl bg-[#111827] border border-[#243047] overflow-hidden">
+                  <div className="p-4 border-b border-[#243047] flex items-center justify-between">
+                    <h2 className="font-bold text-base text-white flex items-center gap-2"><Trophy className="w-4 h-4 text-amber-400" /> Season Scoreboard</h2>
+                    <span className="text-xs text-slate-400">Sorted by Wins → Aggregate Points</span>
+                  </div>
+                  <table className="w-full text-left border-collapse text-sm">
+                    <thead className="bg-[#1a2335] text-[11px] uppercase text-slate-400">
+                      <tr>
+                        <th className="py-2 px-4">#</th>
+                        <th className="py-2 px-4">Player</th>
+                        <th className="py-2 px-4 text-right">Wins</th>
+                        <th className="py-2 px-4 text-right">Points</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {seasonStandings.map((row, idx) => (
+                        <tr key={row.player.id} className="border-t border-[#243047]/70">
+                          <td className="py-2.5 px-4 font-bold text-slate-400">{idx + 1}</td>
+                          <td className="py-2.5 px-4 font-bold text-white">{row.player.name}</td>
+                          <td className="py-2.5 px-4 text-right font-extrabold text-emerald-400">{row.wins}</td>
+                          <td className="py-2.5 px-4 text-right font-bold text-violet-300">{row.points}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {rounds.filter(r => r.status === 'REVEALED').map(r => {
+                  const ballots = allRevealedBallots[r.id] || {};
+                  const stats = computeRoundStats(r, ballots);
+                  return (
+                    <div key={r.id} className="rounded-2xl bg-[#111827] border border-[#243047] overflow-hidden">
+                      <div className="p-4 border-b border-[#243047] flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h3 className="font-bold text-sm text-white">Round {r.number}: {r.title}</h3>
+                          <p className="text-xs text-emerald-300">Winner: {stats.winningSongs.map(s => `${s.playerId} — ${s.title}`).join(' / ') || 'No votes yet'} ({stats.maxPts} pts)</p>
+                        </div>
+                        <button onClick={() => copyDiscordRecap(r)} className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold flex items-center gap-1.5">
+                          <Share2 className="w-3.5 h-3.5" /> Copy Discord Recap
+                        </button>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full border-collapse text-xs">
+                          <thead>
+                            <tr>
+                              <th className="p-2 text-left bg-violet-950 text-violet-100">NAME</th>
+                              {(r.songs || []).map(s => <th key={s.id} className="p-2 text-center bg-violet-950/80 text-violet-100 border-l border-violet-800/40">{s.title}</th>)}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {Object.entries(ballots).map(([voterKey, b]) => (
+                              <tr key={voterKey} className="border-t border-[#243047]/60">
+                                <td className="p-2 font-bold text-slate-200 whitespace-nowrap">{b.voterName || voterKey}</td>
+                                {(r.songs || []).map(s => {
+                                  const raw = b.scores?.[s.id];
+                                  const bonus = getMagicBoyBonus(r, voterKey, raw);
+                                  const eff = getEffectiveScore(r, voterKey, raw);
+                                  return <td key={s.id} className={`p-2 text-center border-l border-[#243047]/50 ${bonus > 0 ? 'text-fuchsia-300 font-bold' : ''}`}>{eff ?? '—'}{bonus > 0 ? '✨' : ''}</td>;
+                                })}
+                              </tr>
+                            ))}
+                          </tbody>
+                          <tfoot>
+                            <tr className="border-t-2 border-[#243047]">
+                              <td className="p-2 font-extrabold bg-[#1a2335]">TOTAL</td>
+                              {(r.songs || []).map(s => (
+                                <td key={s.id} className="p-2 text-center font-extrabold" style={getHeatStyle(stats.songTotals[s.id] || 0, stats.minPts, stats.maxPts)}>
+                                  {stats.songTotals[s.id] || 0}
+                                </td>
+                              ))}
+                            </tr>
+                            <tr className="border-t border-[#243047]">
+                              <td className="p-2 font-bold text-slate-400 bg-[#1a2335]">SUBMITTER</td>
+                              {(r.songs || []).map(s => <td key={s.id} className="p-2 text-center font-bold text-slate-300 bg-[#1a2335]/60">{s.playerId}</td>)}
+                            </tr>
+                          </tfoot>
+                        </table>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* TAB 4: GAMEMASTER */}
+            {activeTab === 'gm' && (
+              isGM ? (
+                <div className="space-y-5">
+                  <div className="p-5 rounded-2xl bg-[#111827] border border-[#243047] space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h2 className="font-bold text-lg text-white flex items-center gap-2"><Crown className="w-5 h-5 text-amber-400" /> Gamemaster Controls ({season.name})</h2>
+                      <button onClick={handleAddRound} className="px-3.5 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold flex items-center gap-1.5">
+                        <Plus className="w-4 h-4" /> Add Round
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input value={newPlayerName} onChange={e => setNewPlayerName(e.target.value)} placeholder="Add player name..." className="px-3 py-1.5 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs text-white" />
+                      <button onClick={handleAddPlayer} className="px-3 py-1.5 rounded-xl bg-[#1a2335] border border-[#243047] text-xs font-semibold text-white">Add Player</button>
+                    </div>
+                  </div>
+
+                  {/* Rounds List with Plain-Text Prompts + Magic Boy */}
+                  <div className="space-y-3">
+                    {rounds.map(r => {
+                      const mb = r.magicBoy || DEFAULT_MAGIC_BOY;
+                      return (
+                        <div key={r.id} className="p-4 rounded-2xl bg-[#111827] border border-[#243047] space-y-3">
+                          <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
+                            <input
+                              defaultValue={r.title}
+                              onBlur={e => handleUpdateRoundField(r, { title: e.target.value })}
+                              className="md:col-span-3 px-2.5 py-1.5 rounded-lg bg-[#0b0f19] border border-[#243047] text-xs font-semibold text-white"
+                            />
+                            <select
+                              value={r.promptAuthorId || ''}
+                              onChange={e => handleUpdateRoundField(r, { promptAuthorId: e.target.value })}
+                              className="md:col-span-2 px-2 py-1.5 rounded-lg bg-[#0b0f19] border border-[#243047] text-xs text-slate-200"
+                            >
+                              {(season.players || []).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                            </select>
+                            <input
+                              defaultValue={r.prompt}
+                              onBlur={e => handleUpdateRoundField(r, { prompt: e.target.value })}
+                              className="md:col-span-4 px-2.5 py-1.5 rounded-lg bg-[#0b0f19] border border-[#243047] text-xs text-slate-300"
+                            />
+                            <div className="md:col-span-3 flex flex-wrap gap-1.5 justify-end">
+                              {r.status === 'OPEN' && (
+                                <>
+                                  <button onClick={() => handleStartRound(r, false)} className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1">
+                                    <Play className="w-3.5 h-3.5" /> Start + YT
+                                  </button>
+                                  <button onClick={() => handleStartRound(r, true)} className="px-2.5 py-1.5 rounded-lg bg-[#1a2335] border border-[#243047] text-slate-300 text-xs font-semibold" title="Start voting using a quick YouTube queue without OAuth">
+                                    Start (No API)
+                                  </button>
+                                </>
+                              )}
+                              {r.status === 'VOTING' && (
+                                <button onClick={() => handleRevealRound(r)} className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold flex items-center gap-1">
+                                  <Eye className="w-3.5 h-3.5" /> Reveal
+                                </button>
+                              )}
+                              {r.status === 'REVEALED' && <span className="text-xs text-emerald-400 font-semibold">Revealed</span>}
+                            </div>
+                          </div>
+
+                          <div className="pt-2 border-t border-[#243047]/60 flex flex-wrap items-center gap-3 text-xs">
+                            <span className="text-slate-400">🎵 {(r.songs || []).length} songs</span>
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(mb.enabled)}
+                                onChange={e => handleUpdateRoundField(r, { magicBoy: { ...mb, enabled: e.target.checked } })}
+                              />
+                              <span className="text-fuchsia-300 font-semibold flex items-center gap-1"><Sparkles className="w-3.5 h-3.5" /> Magic Boy ({r.promptAuthorId})</span>
+                            </label>
+                            {mb.enabled && (
+                              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                                <label>1st +<input type="number" min="0" value={mb.bonusFirst} onChange={e => handleUpdateRoundField(r, { magicBoy: { ...mb, bonusFirst: Number(e.target.value) || 0 } })} className="w-12 ml-1 px-1 py-0.5 rounded bg-[#0b0f19] border border-[#243047] text-center" /></label>
+                                <label>2nd +<input type="number" min="0" value={mb.bonusSecond} onChange={e => handleUpdateRoundField(r, { magicBoy: { ...mb, bonusSecond: Number(e.target.value) || 0 } })} className="w-12 ml-1 px-1 py-0.5 rounded bg-[#0b0f19] border border-[#243047] text-center" /></label>
+                                <label>3rd +<input type="number" min="0" value={mb.bonusThird} onChange={e => handleUpdateRoundField(r, { magicBoy: { ...mb, bonusThird: Number(e.target.value) || 0 } })} className="w-12 ml-1 px-1 py-0.5 rounded bg-[#0b0f19] border border-[#243047] text-center" /></label>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Round-Linked Sudden Death Launcher */}
+                  <div className="p-5 rounded-2xl bg-[#111827] border border-[#243047] space-y-3">
+                    <h3 className="font-bold text-sm text-white flex items-center gap-2"><Zap className="w-4 h-4 text-amber-400" /> Sudden Death Tiebreaker</h3>
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                      <select value={sdForm.roundId || activeRound?.id || ''} onChange={e => setSdForm(p => ({ ...p, roundId: e.target.value }))} className="px-2.5 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs">
+                        {rounds.map(r => <option key={r.id} value={r.id}>Round {r.number}: {r.title}</option>)}
+                      </select>
+                      <select value={sdForm.p1 || season.players?.[0]?.id || ''} onChange={e => setSdForm(p => ({ ...p, p1: e.target.value }))} className="px-2.5 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs">
+                        {(season.players || []).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                      </select>
+                      <select value={sdForm.p2 || season.players?.[1]?.id || ''} onChange={e => setSdForm(p => ({ ...p, p2: e.target.value }))} className="px-2.5 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs">
+                        {(season.players || []).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                      </select>
+                      <button onClick={handleLaunchSuddenDeath} className="px-3 py-2 rounded-xl bg-amber-500 text-amber-950 font-bold text-xs">Launch Tiebreaker</button>
+                    </div>
+                    {rounds.filter(r => r.suddenDeath).map(r => (
+                      <div key={r.id} className="p-2.5 rounded-xl bg-[#0b0f19] border border-[#243047] flex items-center justify-between text-xs">
+                        <span>R{r.number}: {r.suddenDeath.tiedPlayerIds.join(' vs ')} ({r.suddenDeath.status})</span>
+                        <div className="flex gap-1.5">
+                          {r.suddenDeath.status === 'VOTING' && <button onClick={() => handleResolveSd(r)} className="px-2.5 py-1 rounded bg-emerald-600 text-white font-semibold">Resolve</button>}
+                          <button onClick={() => handleUpdateRoundField(r, { suddenDeath: null })} className="px-2.5 py-1 rounded bg-rose-600/20 text-rose-300 font-semibold">Clear</button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="p-8 rounded-2xl bg-[#111827] border border-[#243047] text-center text-sm text-slate-400">
+                  Only the assigned Gamemaster can edit settings for <strong>{season.name}</strong>.
+                </div>
+              )
+            )}
+          </>
         )}
       </main>
+
+      {/* New Season Modal */}
+      {showNewSeasonModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <form onSubmit={handleCreateSeason} className="max-w-md w-full bg-[#111827] border border-[#243047] rounded-2xl p-6 space-y-4">
+            <h3 className="text-lg font-extrabold text-white">Create New Season</h3>
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Season Name</label>
+              <input required value={newSeasonName} onChange={e => setNewSeasonName(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-sm text-white" />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Number of Rounds</label>
+              <input type="number" min="1" max="30" value={newSeasonRounds} onChange={e => setNewSeasonRounds(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-sm text-white" />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Player Roster (comma-separated)</label>
+              <textarea rows={3} value={newSeasonPlayers} onChange={e => setNewSeasonPlayers(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs text-white" />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setShowNewSeasonModal(false)} className="px-4 py-2 rounded-xl bg-[#1a2335] text-xs font-semibold text-slate-300">Cancel</button>
+              <button type="submit" className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white">Create Season</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Toast */}
+      {toast && (
+        <div className="fixed bottom-4 right-4 z-50 px-4 py-2.5 rounded-xl bg-[#111827] border border-violet-500/40 text-xs font-semibold text-white shadow-xl">
+          {toast.msg}
+        </div>
+      )}
     </div>
   );
 }
