@@ -77,6 +77,7 @@ export async function createRandomizedYouTubePlaylist({ accessToken, title, desc
       body: JSON.stringify({
         snippet: {
           playlistId,
+          position: insertedOrder.length,
           resourceId: { kind: 'youtube#video', videoId }
         }
       })

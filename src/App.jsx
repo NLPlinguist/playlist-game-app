@@ -161,6 +161,22 @@ export default function App() {
 
   const isGM = Boolean(user && season && (!season.gamemasterUid || season.gamemasterUid === user.uid));
 
+  function isOwnSong(song) {
+    if (!song || !user) return false;
+    return song.playerUid === user.uid || (myPlayer && song.playerId === myPlayer.id);
+  }
+
+  function getOrderedSongs(round) {
+    const songs = round?.songs || [];
+    const order = round?.playlistOrder || [];
+    if (!order.length) return songs;
+    const byId = new Map(songs.map(s => [s.id, s]));
+    const ordered = order.map(id => byId.get(id)).filter(Boolean);
+    const seen = new Set(ordered.map(s => s.id));
+    songs.forEach(s => { if (!seen.has(s.id)) ordered.push(s); });
+    return ordered;
+  }
+
   // Prompt first-time player in a season to set their name & emoji
   useEffect(() => {
     if (user && season && !myPlayer) {
@@ -437,19 +453,25 @@ export default function App() {
 
   async function handleSubmitBallot() {
     if (!activeRound || !user || !season) return;
-    const missing = (activeRound.songs || []).filter(s => draftBallot[s.id] === undefined);
+    const songs = activeRound.songs || [];
+    const missing = songs.filter(s => !isOwnSong(s) && draftBallot[s.id] === undefined);
     if (missing.length > 0) {
-      notify(`Score all songs first (${missing.length} remaining).`, 'error');
+      notify(`Score all other songs first (${missing.length} remaining).`, 'error');
       return;
     }
+    const finalScores = { ...draftBallot };
+    songs.forEach(s => {
+      if (isOwnSong(s)) finalScores[s.id] = 'X';
+    });
     await setDoc(doc(db, 'seasons', season.id, 'rounds', activeRound.id, 'ballots', user.uid), {
       voterUid: user.uid,
       voterPlayerId: myPlayer?.id || user.uid,
       voterName: myPlayer?.name || user.displayName || user.email,
-      scores: draftBallot,
+      scores: finalScores,
       submittedAt: new Date().toISOString()
     });
-    setMySubmittedBallot(draftBallot);
+    setDraftBallot(finalScores);
+    setMySubmittedBallot(finalScores);
     notify('Ballot submitted and locked in!', 'success');
   }
 
@@ -811,9 +833,73 @@ export default function App() {
                   </div>
                 )}
 
+                {activeRound.status === 'OPEN' ? (() => {
+                  const submittedSongs = activeRound.songs || [];
+                  const hasSubmitted = (p) => submittedSongs.some(s => s.playerUid === p.uid || s.playerId === p.id);
+                  const mySub = submittedSongs.find(s => isOwnSong(s));
+                  const submittedPlayers = (season.players || []).filter(hasSubmitted);
+                  const waitingPlayers = (season.players || []).filter(p => !hasSubmitted(p));
+                  return (
+                    <div className="p-5 rounded-2xl bg-[#111827] border border-[#243047] space-y-4">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div>
+                          <h3 className="font-bold text-base text-white flex items-center gap-2">
+                            <Lock className="w-4 h-4 text-violet-400" /> Songs Hidden Until Round Starts
+                          </h3>
+                          <p className="text-xs text-slate-400 mt-0.5">
+                            Submissions stay hidden until the Gamemaster creates the randomized playlist and opens voting.
+                          </p>
+                        </div>
+                        <button
+                          onClick={() => setActiveTab('submit')}
+                          className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold shrink-0"
+                        >
+                          {mySub ? 'Edit Your Submission' : 'Submit Your Song'}
+                        </button>
+                      </div>
+
+                      {mySub && (
+                        <div className="p-3 rounded-xl bg-violet-950/30 border border-violet-500/30 flex items-center gap-3">
+                          {mySub.videoId && (
+                            <a href={cleanYouTubeUrl(mySub.url, mySub.videoId)} target="_blank" rel="noreferrer" className="w-16 h-10 rounded-lg overflow-hidden shrink-0 block border border-[#243047]">
+                              <img src={`https://i.ytimg.com/vi/${mySub.videoId}/hqdefault.jpg`} alt={mySub.title} className="w-full h-full object-cover" />
+                            </a>
+                          )}
+                          <div className="min-w-0">
+                            <p className="text-[11px] font-semibold text-violet-300">Your Submitted Song</p>
+                            <p className="text-sm font-bold text-white truncate">{mySub.title}</p>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[#243047]/70">
+                        <div>
+                          <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 mb-2">Submitted ({submittedPlayers.length})</p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {submittedPlayers.length ? submittedPlayers.map(p => (
+                              <span key={p.id} className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-200 text-xs font-semibold">
+                                {p.emoji || '🎧'} {p.name}
+                              </span>
+                            )) : <span className="text-xs text-slate-500">No submissions yet.</span>}
+                          </div>
+                        </div>
+                        <div>
+                          <p className="text-[11px] font-bold uppercase tracking-wider text-amber-400 mb-2">Still Needs to Submit ({waitingPlayers.length})</p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {waitingPlayers.length ? waitingPlayers.map(p => (
+                              <span key={p.id} className="px-2.5 py-1 rounded-lg bg-[#1a2335] border border-[#243047] text-slate-300 text-xs font-semibold">
+                                {p.emoji || '🎧'} {p.name}
+                              </span>
+                            )) : <span className="text-xs text-emerald-300 font-semibold">Everyone is in! Ready to start.</span>}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })() : (
                 <div className="space-y-2.5">
-                  {((activeRound.playlistOrder?.length ? activeRound.playlistOrder.map(id => (activeRound.songs || []).find(s => s.id === id)).filter(Boolean) : activeRound.songs) || []).map((song, idx) => {
-                    const isOwn = song.playerUid === user.uid || (myPlayer && song.playerId === myPlayer.id);
+                  {getOrderedSongs(activeRound).map((song, idx) => {
+                    const isOwn = isOwnSong(song);
                     const score = (mySubmittedBallot || draftBallot)[song.id];
                     const vid = song.videoId || extractYouTubeId(song.url);
                     const cleanHref = cleanYouTubeUrl(song.url, vid);
@@ -834,15 +920,13 @@ export default function App() {
                           <div className="min-w-0">
                             <a href={cleanHref} target="_blank" rel="noreferrer" className="font-semibold text-sm text-white hover:text-violet-300 truncate block">{song.title}</a>
                             <p className="text-xs text-slate-400">
-                              {activeRound.status === 'REVEALED' ? `Submitted by ${submitter.emoji} ${submitter.name}` : isOwn ? 'Your submission (locked to X)' : 'Submitter hidden until reveal'}
+                              {activeRound.status === 'REVEALED' ? `Submitted by ${submitter.emoji} ${submitter.name}` : isOwn ? 'Your submission (auto-marked X, 0 pts)' : 'Submitter hidden until reveal'}
                             </p>
                           </div>
                         </div>
                         <div className="flex gap-1.5 shrink-0 self-end sm:self-center">
                           {isOwn ? (
                             <span className="px-3 py-1.5 rounded-lg bg-violet-500/20 text-violet-300 text-xs font-bold">X (Own)</span>
-                          ) : activeRound.status === 'OPEN' ? (
-                            <span className="text-xs text-slate-500">Awaiting start</span>
                           ) : [5, 3, 2, 1, 0].map(pts => {
                             const bonus = getMagicBoyBonus(activeRound, myPlayer?.id || user.uid, pts);
                             const active = score === pts;
@@ -874,6 +958,7 @@ export default function App() {
                     );
                   })}
                 </div>
+                )}
               </div>
             )}
 
@@ -982,7 +1067,7 @@ export default function App() {
                           <thead>
                             <tr>
                               <th className="p-2 text-left bg-violet-950 text-violet-100">NAME</th>
-                              {(r.songs || []).map(s => <th key={s.id} className="p-2 text-center bg-violet-950/80 text-violet-100 border-l border-violet-800/40">{s.title}</th>)}
+                              {getOrderedSongs(r).map(s => <th key={s.id} className="p-2 text-center bg-violet-950/80 text-violet-100 border-l border-violet-800/40">{s.title}</th>)}
                             </tr>
                           </thead>
                           <tbody>
@@ -991,7 +1076,7 @@ export default function App() {
                               return (
                                 <tr key={voterKey} className="border-t border-[#243047]/60">
                                   <td className="p-2 font-bold text-slate-200 whitespace-nowrap">{vp.emoji} {vp.name}</td>
-                                  {(r.songs || []).map(s => {
+                                  {getOrderedSongs(r).map(s => {
                                     const raw = b.scores?.[s.id];
                                     const bonus = getMagicBoyBonus(r, voterKey, raw);
                                     const eff = getEffectiveScore(r, voterKey, raw);
@@ -1004,7 +1089,7 @@ export default function App() {
                           <tfoot>
                             <tr className="border-t-2 border-[#243047]">
                               <td className="p-2 font-extrabold bg-[#1a2335]">TOTAL</td>
-                              {(r.songs || []).map(s => (
+                              {getOrderedSongs(r).map(s => (
                                 <td key={s.id} className="p-2 text-center font-extrabold" style={getHeatStyle(stats.songTotals[s.id] || 0, stats.minPts, stats.maxPts)}>
                                   {stats.songTotals[s.id] || 0}
                                 </td>
@@ -1012,7 +1097,7 @@ export default function App() {
                             </tr>
                             <tr className="border-t border-[#243047]">
                               <td className="p-2 font-bold text-slate-400 bg-[#1a2335]">SUBMITTER</td>
-                              {(r.songs || []).map(s => <td key={s.id} className="p-2 text-center font-bold text-slate-300 bg-[#1a2335]/60">{resolvePlayer(s.playerId).short}</td>)}
+                              {getOrderedSongs(r).map(s => <td key={s.id} className="p-2 text-center font-bold text-slate-300 bg-[#1a2335]/60">{resolvePlayer(s.playerId).short}</td>)}
                             </tr>
                           </tfoot>
                         </table>
