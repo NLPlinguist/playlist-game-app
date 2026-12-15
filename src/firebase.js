@@ -25,6 +25,10 @@ export async function signInPlayer() {
 export async function signInGamemasterWithYouTube() {
   const provider = new GoogleAuthProvider();
   provider.addScope('https://www.googleapis.com/auth/youtube');
+  provider.setCustomParameters({
+    prompt: 'consent',
+    include_granted_scopes: 'true'
+  });
   const result = await signInWithPopup(auth, provider);
   const credential = GoogleAuthProvider.credentialFromResult(result);
   return {

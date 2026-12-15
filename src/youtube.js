@@ -2,6 +2,11 @@
  * Extracts an 11-character YouTube video ID from standard YouTube,
  * YouTube Music, youtu.be, or Shorts URLs.
  */
+export function cleanYouTubeUrl(url, fallbackVideoId = null) {
+  const id = fallbackVideoId || extractYouTubeId(url);
+  return id ? `https://www.youtube.com/watch?v=${id}` : (url || '');
+}
+
 export function extractYouTubeId(url) {
   if (!url) return null;
   const patterns = [

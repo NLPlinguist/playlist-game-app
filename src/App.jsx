@@ -33,7 +33,7 @@ import {
   Zap
 } from 'lucide-react';
 import { auth, db, logout, signInGamemasterWithYouTube, signInPlayer } from './firebase';
-import { createRandomizedYouTubePlaylist, extractYouTubeId, shuffleArray } from './youtube';
+import { cleanYouTubeUrl, createRandomizedYouTubePlaylist, extractYouTubeId, shuffleArray } from './youtube';
 
 const DEFAULT_MAGIC_BOY = { enabled: false, bonusFirst: 3, bonusSecond: 2, bonusThird: 1 };
 const PALETTE = ['#8b5cf6', '#ec4899', '#3b82f6', '#10b981', '#f59e0b', '#06b6d4', '#f97316', '#6366f1', '#14b8a6', '#ef4444', '#a855f7'];
@@ -343,12 +343,13 @@ export default function App() {
 
     const playerId = myPlayer?.id || user.uid;
     const others = (round.songs || []).filter(s => s.playerUid !== user.uid && s.playerId !== playerId);
+    const cleanUrl = cleanYouTubeUrl(url, videoId);
     const nextSongs = [...others, {
       id: existing?.id || `${round.id}_${user.uid.slice(0, 8)}`,
       playerId,
       playerUid: user.uid,
       title,
-      url,
+      url: cleanUrl,
       videoId
     }];
     await updateDoc(doc(db, 'seasons', season.id, 'rounds', round.id), { songs: nextSongs });
@@ -397,7 +398,8 @@ export default function App() {
       setActiveRoundId(round.id);
       notify(`Round ${round.number} started! Edits locked & playlists published.`, 'success');
     } catch (err) {
-      setErrorBanner(`YouTube playlist error: ${err.message} (You can also use "Start (No API)" to open voting immediately.)`);
+      setYtToken(null);
+      setErrorBanner(`YouTube playlist error: ${err.message} — Make sure you check the "Manage your YouTube account" box on the Google permission popup. (You can also use "Start (No API)" to open voting immediately.)`);
     }
   }
 
@@ -481,7 +483,7 @@ export default function App() {
       return;
     }
     const sd = { ...round.suddenDeath };
-    sd.submissions = { ...(sd.submissions || {}), [myPlayer.id]: { title: sdSongInput.title.trim(), url: sdSongInput.url.trim() } };
+    sd.submissions = { ...(sd.submissions || {}), [myPlayer.id]: { title: sdSongInput.title.trim(), url: cleanYouTubeUrl(sdSongInput.url.trim()) } };
     if (Object.keys(sd.submissions).length >= 2) sd.status = 'VOTING';
     await updateDoc(doc(db, 'seasons', season.id, 'rounds', round.id), { suddenDeath: sd });
     setSdSongInput({ title: '', url: '' });
@@ -766,7 +768,7 @@ export default function App() {
                           const picked = activeRound.suddenDeath.votes?.[myPlayer.id] === pid;
                           return (
                             <div key={pid} className="p-3 rounded-xl bg-[#0b0f19] border border-[#243047] flex items-center justify-between gap-2">
-                              <a href={sub?.url} target="_blank" rel="noreferrer" className="text-xs font-semibold text-white hover:underline truncate">{sub?.title}</a>
+                              <a href={cleanYouTubeUrl(sub?.url)} target="_blank" rel="noreferrer" className="text-xs font-semibold text-white hover:underline truncate">{sub?.title}</a>
                               <button onClick={() => handleVoteSd(activeRound, pid)} className={`px-3 py-1.5 rounded-lg text-xs font-bold ${picked ? 'bg-amber-500 text-amber-950' : 'bg-violet-600 text-white'}`}>
                                 {picked ? 'Voted' : 'Vote'}
                               </button>
@@ -814,15 +816,23 @@ export default function App() {
                     const isOwn = song.playerUid === user.uid || (myPlayer && song.playerId === myPlayer.id);
                     const score = (mySubmittedBallot || draftBallot)[song.id];
                     const vid = song.videoId || extractYouTubeId(song.url);
+                    const cleanHref = cleanYouTubeUrl(song.url, vid);
                     const canEdit = activeRound.status === 'VOTING' && !mySubmittedBallot && !isOwn;
                     const submitter = resolvePlayer(song.playerId || song.playerUid);
                     return (
                       <div key={song.id} className={`p-3.5 rounded-xl bg-[#111827] border ${isOwn ? 'border-violet-500/40' : 'border-[#243047]'} flex flex-col sm:flex-row sm:items-center justify-between gap-3`}>
                         <div className="flex items-center gap-3 min-w-0">
                           <span className="text-xs font-bold text-slate-500 w-5">{idx + 1}</span>
-                          {vid && <img src={`https://i.ytimg.com/vi/${vid}/hqdefault.jpg`} alt={song.title} className="w-16 h-10 object-cover rounded-lg shrink-0" />}
+                          {vid && (
+                            <a href={cleanHref} target="_blank" rel="noreferrer" title={`Watch ${song.title} on YouTube`} className="relative w-16 h-10 rounded-lg overflow-hidden shrink-0 group block border border-[#243047]">
+                              <img src={`https://i.ytimg.com/vi/${vid}/hqdefault.jpg`} alt={song.title} className="w-full h-full object-cover" />
+                              <span className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                                <Play className="w-4 h-4 text-white fill-white" />
+                              </span>
+                            </a>
+                          )}
                           <div className="min-w-0">
-                            <a href={song.url} target="_blank" rel="noreferrer" className="font-semibold text-sm text-white hover:text-violet-300 truncate block">{song.title}</a>
+                            <a href={cleanHref} target="_blank" rel="noreferrer" className="font-semibold text-sm text-white hover:text-violet-300 truncate block">{song.title}</a>
                             <p className="text-xs text-slate-400">
                               {activeRound.status === 'REVEALED' ? `Submitted by ${submitter.emoji} ${submitter.name}` : isOwn ? 'Your submission (locked to X)' : 'Submitter hidden until reveal'}
                             </p>
@@ -884,7 +894,14 @@ export default function App() {
                         <p className="text-xs text-slate-400">{r.prompt}</p>
                       </div>
                       <div className="flex-1 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                        {vid && <img src={`https://i.ytimg.com/vi/${vid}/hqdefault.jpg`} alt="thumb" className="w-16 h-10 object-cover rounded-lg shrink-0 hidden sm:block" />}
+                        {vid && (
+                          <a href={cleanYouTubeUrl(val.url, vid)} target="_blank" rel="noreferrer" title="Open on YouTube" className="relative w-16 h-10 rounded-lg overflow-hidden shrink-0 hidden sm:block group border border-[#243047]">
+                            <img src={`https://i.ytimg.com/vi/${vid}/hqdefault.jpg`} alt="thumb" className="w-full h-full object-cover" />
+                            <span className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                              <Play className="w-3.5 h-3.5 text-white fill-white" />
+                            </span>
+                          </a>
+                        )}
                         {locked ? (
                           <div className="flex-1 p-2.5 rounded-xl bg-[#0b0f19] border border-[#243047] flex items-center justify-between text-xs">
                             <span>{existing ? existing.title : 'No song submitted'}</span>
