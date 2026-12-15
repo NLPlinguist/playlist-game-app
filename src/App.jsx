@@ -17,6 +17,7 @@ import {
   Copy,
   Crown,
   Disc3,
+  Edit3,
   Eye,
   Lock,
   LogOut,
@@ -25,6 +26,7 @@ import {
   Plus,
   Share2,
   Sparkles,
+  Trash2,
   Trophy,
   Vote,
   Youtube,
@@ -35,19 +37,20 @@ import { createRandomizedYouTubePlaylist, extractYouTubeId, shuffleArray } from 
 
 const DEFAULT_MAGIC_BOY = { enabled: false, bonusFirst: 3, bonusSecond: 2, bonusThird: 1 };
 const PALETTE = ['#8b5cf6', '#ec4899', '#3b82f6', '#10b981', '#f59e0b', '#06b6d4', '#f97316', '#6366f1', '#14b8a6', '#ef4444', '#a855f7'];
+const EMOJI_CHOICES = ['🎧', '🎸', '🎹', '🎤', '🎷', '💿', '🔥', '⚡', '👑', '💀', '👾', '🦊', '🐸', '🦖', '🐺', '🦉', '🦄', '👻', '🌙', '🍄', '🌵', '🚀', '🎭', '🍕'];
 
-function getMagicBoyBonus(round, voterKey, rawScore) {
+function getMagicBoyBonus(round, voterId, rawScore) {
   const mb = round?.magicBoy;
-  if (!mb?.enabled || !voterKey || voterKey !== round?.promptAuthorId) return 0;
+  if (!mb?.enabled || !voterId || voterId !== round?.promptAuthorId) return 0;
   if (rawScore === 5) return Number(mb.bonusFirst) || 0;
   if (rawScore === 3) return Number(mb.bonusSecond) || 0;
   if (rawScore === 2) return Number(mb.bonusThird) || 0;
   return 0;
 }
 
-function getEffectiveScore(round, voterKey, rawScore) {
+function getEffectiveScore(round, voterId, rawScore) {
   if (typeof rawScore !== 'number' || Number.isNaN(rawScore)) return rawScore;
-  return rawScore + getMagicBoyBonus(round, voterKey, rawScore);
+  return rawScore + getMagicBoyBonus(round, voterId, rawScore);
 }
 
 function getHeatStyle(val, min, max) {
@@ -93,16 +96,18 @@ export default function App() {
   // Ballots state
   const [draftBallot, setDraftBallot] = useState({});
   const [mySubmittedBallot, setMySubmittedBallot] = useState(null);
-  const [allRevealedBallots, setAllRevealedBallots] = useState({}); // roundId -> { voterKey: ballotDoc }
+  const [allRevealedBallots, setAllRevealedBallots] = useState({});
 
-  // Forms / modals
+  // Modals & form state
   const [showNewSeasonModal, setShowNewSeasonModal] = useState(false);
   const [newSeasonName, setNewSeasonName] = useState('2026 Season 4');
   const [newSeasonRounds, setNewSeasonRounds] = useState(11);
-  const [newSeasonPlayers, setNewSeasonPlayers] = useState('GRANITE, PERK, VLAD, WORMWOOD, MANDY, ATHEN, COOL F, SCOTT, MERTS, DANZIG, CAINHURST');
-  const [newPlayerName, setNewPlayerName] = useState('');
-  const [promptIdea, setPromptIdea] = useState('');
-  const [subInputs, setSubInputs] = useState({}); // roundId -> { title, url }
+
+  const [showProfileModal, setShowProfileModal] = useState(false);
+  const [profileName, setProfileName] = useState('');
+  const [profileEmoji, setProfileEmoji] = useState('🎧');
+
+  const [subInputs, setSubInputs] = useState({});
   const [sdForm, setSdForm] = useState({ roundId: '', p1: '', p2: '' });
   const [sdSongInput, setSdSongInput] = useState({ title: '', url: '' });
 
@@ -120,7 +125,7 @@ export default function App() {
     setAuthReady(true);
   }), []);
 
-  // 2. Dynamic Seasons listener (no hardcoded season ID!)
+  // 2. Dynamic Seasons listener
   useEffect(() => {
     if (!user) return;
     setErrorBanner('');
@@ -141,15 +146,31 @@ export default function App() {
 
   const season = useMemo(() => seasons.find(s => s.id === selectedSeasonId) || null, [seasons, selectedSeasonId]);
 
-  // Identify current player record in this season (linked by uid)
   const myPlayer = useMemo(() => {
     if (!season || !user) return null;
-    return (season.players || []).find(p => p.uid === user.uid) || null;
+    return (season.players || []).find(p => p.uid === user.uid || p.id === user.uid) || null;
   }, [season, user]);
+
+  // Helper to resolve player display info from either uid or legacy string playerId
+  function resolvePlayer(idOrUid) {
+    if (!idOrUid) return { id: '', name: 'Unassigned', short: '—', emoji: '🎵', color: '#64748b' };
+    const found = (season?.players || []).find(p => p.id === idOrUid || p.uid === idOrUid);
+    if (found) return { emoji: '🎧', ...found };
+    return { id: idOrUid, name: idOrUid, short: String(idOrUid).slice(0, 8), emoji: '🎧', color: '#64748b' };
+  }
 
   const isGM = Boolean(user && season && (!season.gamemasterUid || season.gamemasterUid === user.uid));
 
-  // 3. Dynamic Rounds listener for selected season
+  // Prompt first-time player in a season to set their name & emoji
+  useEffect(() => {
+    if (user && season && !myPlayer) {
+      setProfileName((user.displayName || '').split(' ')[0] || '');
+      setProfileEmoji(EMOJI_CHOICES[Math.floor(Math.random() * EMOJI_CHOICES.length)]);
+      setShowProfileModal(true);
+    }
+  }, [user?.uid, season?.id, Boolean(myPlayer)]);
+
+  // 3. Dynamic Rounds listener
   useEffect(() => {
     if (!user || !selectedSeasonId) { setRounds([]); return; }
     return onSnapshot(
@@ -168,7 +189,7 @@ export default function App() {
 
   const activeRound = useMemo(() => rounds.find(r => r.id === activeRoundId) || rounds[0] || null, [rounds, activeRoundId]);
 
-  // 4. Load my ballot for activeRound + all ballots for REVEALED rounds
+  // 4. Load my ballot + revealed ballots
   useEffect(() => {
     if (!user || !selectedSeasonId || !activeRound) return;
     getDoc(doc(db, 'seasons', selectedSeasonId, 'rounds', activeRound.id, 'ballots', user.uid))
@@ -214,37 +235,81 @@ export default function App() {
   // =========================================================================
   // ACTIONS
   // =========================================================================
+  async function handleSaveProfile(e) {
+    e.preventDefault();
+    if (!user || !season) return;
+    const cleanName = profileName.trim();
+    if (!cleanName) {
+      notify('Please enter your player name.', 'error');
+      return;
+    }
+    const existingList = season.players || [];
+    const exists = existingList.some(p => p.uid === user.uid || p.id === user.uid);
+    const updatedPlayers = exists
+      ? existingList.map(p =>
+          (p.uid === user.uid || p.id === user.uid)
+            ? { ...p, name: cleanName, short: cleanName.slice(0, 10), emoji: profileEmoji }
+            : p
+        )
+      : [
+          ...existingList,
+          {
+            id: user.uid,
+            uid: user.uid,
+            email: user.email || '',
+            name: cleanName,
+            short: cleanName.slice(0, 10),
+            emoji: profileEmoji,
+            color: PALETTE[existingList.length % PALETTE.length]
+          }
+        ];
+
+    await updateDoc(doc(db, 'seasons', season.id), { players: updatedPlayers });
+    setShowProfileModal(false);
+    notify(exists ? 'Profile updated!' : `Welcome to ${season.name}, ${cleanName}!`, 'success');
+  }
+
+  async function handleRemovePlayer(playerId) {
+    if (!season || !isGM) return;
+    const next = (season.players || []).filter(p => p.id !== playerId);
+    await updateDoc(doc(db, 'seasons', season.id), { players: next });
+    notify('Player removed from roster.', 'info');
+  }
+
   async function handleCreateSeason(e) {
     e.preventDefault();
     if (!user || !newSeasonName.trim()) return;
+    if (seasons.length > 0 && !isGM) {
+      notify('Only the Gamemaster can create a new season.', 'error');
+      return;
+    }
     try {
-      const names = newSeasonPlayers.split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
-      const players = names.map((name, idx) => ({
-        id: name,
-        name,
-        short: name.slice(0, 8),
-        color: PALETTE[idx % PALETTE.length],
-        uid: idx === 0 ? user.uid : null
-      }));
-      if (players.length === 0) {
-        const fallbackName = (user.displayName || 'PLAYER 1').toUpperCase();
-        players.push({ id: fallbackName, name: fallbackName, short: fallbackName.slice(0, 8), color: PALETTE[0], uid: user.uid });
-      }
+      const gmName = myPlayer?.name || (user.displayName || 'Gamemaster').split(' ')[0];
+      const gmEmoji = myPlayer?.emoji || '👑';
+      const gmPlayer = {
+        id: user.uid,
+        uid: user.uid,
+        email: user.email || '',
+        name: gmName,
+        short: gmName.slice(0, 10),
+        emoji: gmEmoji,
+        color: PALETTE[0]
+      };
+
       const seasonRef = await addDoc(collection(db, 'seasons'), {
         name: newSeasonName.trim(),
         gamemasterUid: user.uid,
-        players,
+        players: [gmPlayer],
         promptQueue: [],
         createdAt: serverTimestamp()
       });
 
       const count = Math.max(1, Math.min(30, Number(newSeasonRounds) || 1));
       for (let i = 1; i <= count; i++) {
-        const owner = players[(i - 1) % players.length];
         await setDoc(doc(db, 'seasons', seasonRef.id, 'rounds', `round_${i}`), {
           number: i,
-          title: `${owner.short}'s Round`,
-          promptAuthorId: owner.id,
+          title: `Round ${i}`,
+          promptAuthorId: user.uid,
           prompt: `Round ${i} prompt (editable by Gamemaster)`,
           status: 'OPEN',
           magicBoy: { ...DEFAULT_MAGIC_BOY },
@@ -266,36 +331,6 @@ export default function App() {
     }
   }
 
-  async function handleClaimPlayer(playerId) {
-    if (!season || !user) return;
-    const updated = (season.players || []).map(p => {
-      if (p.id === playerId) return { ...p, uid: user.uid, email: user.email };
-      if (p.uid === user.uid) return { ...p, uid: null };
-      return p;
-    });
-    await updateDoc(doc(db, 'seasons', season.id), { players: updated });
-    notify(`Signed in as ${playerId}!`, 'success');
-  }
-
-  async function handleAddPlayer() {
-    const clean = newPlayerName.trim().toUpperCase();
-    if (!clean || !season) return;
-    if ((season.players || []).some(p => p.id === clean)) {
-      notify('Player already in roster.', 'error');
-      return;
-    }
-    const next = [...(season.players || []), {
-      id: clean,
-      name: clean,
-      short: clean.slice(0, 8),
-      color: PALETTE[(season.players?.length || 0) % PALETTE.length],
-      uid: null
-    }];
-    await updateDoc(doc(db, 'seasons', season.id), { players: next });
-    setNewPlayerName('');
-    notify(`Added ${clean} to roster.`, 'success');
-  }
-
   async function handleSaveSubmission(round) {
     if (!user || !season || round.status !== 'OPEN') return;
     const input = subInputs[round.id] || {};
@@ -306,10 +341,10 @@ export default function App() {
     if (!title) { notify('Please enter a song title.', 'error'); return; }
     if (!videoId) { notify('Please paste a valid YouTube or YouTube Music link.', 'error'); return; }
 
-    const playerId = myPlayer?.id || (user.displayName || user.email).toUpperCase();
+    const playerId = myPlayer?.id || user.uid;
     const others = (round.songs || []).filter(s => s.playerUid !== user.uid && s.playerId !== playerId);
     const nextSongs = [...others, {
-      id: existing?.id || `${round.id}_${user.uid.slice(0, 6)}`,
+      id: existing?.id || `${round.id}_${user.uid.slice(0, 8)}`,
       playerId,
       playerUid: user.uid,
       title,
@@ -321,7 +356,7 @@ export default function App() {
   }
 
   async function handleStartRound(round, skipYouTube = false) {
-    if (!season) return;
+    if (!season || !isGM) return;
     if ((round.songs || []).length < 2) {
       notify('Need at least 2 submitted songs before starting a round.', 'error');
       return;
@@ -362,28 +397,29 @@ export default function App() {
       setActiveRoundId(round.id);
       notify(`Round ${round.number} started! Edits locked & playlists published.`, 'success');
     } catch (err) {
-      setErrorBanner(`YouTube playlist error: ${err.message} (You can also use "Start Without YT API" to open voting immediately.)`);
+      setErrorBanner(`YouTube playlist error: ${err.message} (You can also use "Start (No API)" to open voting immediately.)`);
     }
   }
 
   async function handleRevealRound(round) {
+    if (!isGM) return;
     await updateDoc(doc(db, 'seasons', season.id, 'rounds', round.id), { status: 'REVEALED' });
     setActiveTab('results');
     notify(`Round ${round.number} results revealed!`, 'success');
   }
 
   async function handleUpdateRoundField(round, patch) {
+    if (!isGM) return;
     await updateDoc(doc(db, 'seasons', season.id, 'rounds', round.id), patch);
   }
 
   async function handleAddRound() {
-    if (!season) return;
+    if (!season || !isGM) return;
     const num = rounds.length + 1;
-    const defaultAuthor = myPlayer?.id || season.players?.[0]?.id || 'GM';
     await setDoc(doc(db, 'seasons', season.id, 'rounds', `round_${Date.now()}`), {
       number: num,
       title: `Round ${num}`,
-      promptAuthorId: defaultAuthor,
+      promptAuthorId: user.uid,
       prompt: 'Enter prompt description...',
       status: 'OPEN',
       magicBoy: { ...DEFAULT_MAGIC_BOY },
@@ -436,7 +472,7 @@ export default function App() {
     });
     setActiveRoundId(targetId);
     setActiveTab('vote');
-    notify(`Sudden Death attached to round (${p1} vs ${p2})!`, 'success');
+    notify(`Sudden Death attached to round!`, 'success');
   }
 
   async function handleSubmitSdSong(round) {
@@ -469,25 +505,27 @@ export default function App() {
     sd.arbiterUsed = v1 === v2;
     sd.status = 'RESOLVED';
     await updateDoc(doc(db, 'seasons', season.id, 'rounds', round.id), { suddenDeath: sd });
-    notify(`Sudden Death resolved! Winner: ${sd.winnerId}`, 'success');
+    notify(`Sudden Death resolved! Winner: ${resolvePlayer(sd.winnerId).name}`, 'success');
   }
 
-  // Season analytics across all revealed rounds
   const seasonStandings = useMemo(() => {
     if (!season) return [];
     const board = {};
     (season.players || []).forEach(p => {
-      board[p.id] = { player: p, wins: 0, points: 0, roundsPlayed: 0 };
+      board[p.id] = { player: { emoji: '🎧', ...p }, wins: 0, points: 0, roundsPlayed: 0 };
     });
     rounds.filter(r => r.status === 'REVEALED').forEach(r => {
       const stats = computeRoundStats(r, allRevealedBallots[r.id]);
       (r.songs || []).forEach(s => {
-        if (!board[s.playerId]) return;
-        board[s.playerId].points += stats.songTotals[s.id] || 0;
-        board[s.playerId].roundsPlayed += 1;
+        const key = board[s.playerId] ? s.playerId : board[s.playerUid] ? s.playerUid : null;
+        if (!key) return;
+        board[key].points += stats.songTotals[s.id] || 0;
+        board[key].roundsPlayed += 1;
       });
-      if (stats.winningSongs.length === 1 && board[stats.winningSongs[0].playerId]) {
-        board[stats.winningSongs[0].playerId].wins += 1;
+      if (stats.winningSongs.length === 1) {
+        const ws = stats.winningSongs[0];
+        const key = board[ws.playerId] ? ws.playerId : board[ws.playerUid] ? ws.playerUid : null;
+        if (key) board[key].wins += 1;
       } else if (r.suddenDeath?.status === 'RESOLVED' && board[r.suddenDeath.winnerId]) {
         board[r.suddenDeath.winnerId].wins += 1;
       }
@@ -500,11 +538,11 @@ export default function App() {
     const ranked = [...(round.songs || [])].sort((a, b) => (stats.songTotals[b.id] || 0) - (stats.songTotals[a.id] || 0));
     const lines = [
       `🎧 **${season?.name} — Round ${round.number}: ${round.title}**`,
-      `> *Prompt (${round.promptAuthorId}):* ${round.prompt}`,
+      `> *Prompt (${resolvePlayer(round.promptAuthorId).name}):* ${round.prompt}`,
       ''
     ];
     if (round.status === 'REVEALED') {
-      ranked.forEach((s, i) => lines.push(`${i + 1}. **${stats.songTotals[s.id]} pts** — *${s.title}* (${s.playerId})`));
+      ranked.forEach((s, i) => lines.push(`${i + 1}. **${stats.songTotals[s.id]} pts** — *${s.title}* (${resolvePlayer(s.playerId).name})`));
     } else {
       lines.push('🗳️ **Voting is OPEN!** Listen to the randomized playlist and submit your ballot.');
     }
@@ -512,8 +550,15 @@ export default function App() {
     navigator.clipboard?.writeText(lines.join('\n')).then(() => notify('Copied Discord recap!', 'success'));
   }
 
+  const navItems = [
+    { id: 'vote', label: 'Vote', icon: Vote },
+    { id: 'submit', label: 'Submit', icon: Music },
+    { id: 'results', label: 'Results', icon: BarChart3 },
+    ...(isGM ? [{ id: 'gm', label: 'GM', icon: Crown }] : [])
+  ];
+
   // =========================================================================
-  // RENDER STATES
+  // RENDER
   // =========================================================================
   if (!authReady) {
     return <div className="min-h-screen flex items-center justify-center text-slate-400 text-sm">Loading Playlist Game...</div>;
@@ -527,7 +572,7 @@ export default function App() {
             <Disc3 className="w-6 h-6 text-white" />
           </div>
           <h1 className="text-2xl font-extrabold text-white">Playlist Game</h1>
-          <p className="text-sm text-slate-400">Sign in with Google to submit songs, vote on weekly playlists, and view season standings.</p>
+          <p className="text-sm text-slate-400">Sign in with Google to set your player profile, submit songs, vote on weekly playlists, and view season standings.</p>
           <button onClick={signInPlayer} className="w-full py-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold text-sm transition-colors">
             Sign in with Google
           </button>
@@ -537,56 +582,91 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen flex flex-col">
-      {/* Header */}
-      <header className="sticky top-0 z-30 border-b border-[#243047] bg-[#0b0f19]/90 backdrop-blur px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-violet-500 to-fuchsia-500 flex items-center justify-center shrink-0">
-            <Disc3 className="w-4 h-4 text-white" />
+    <div className="min-h-screen flex flex-col pb-20 md:pb-0">
+      {/* Clean Responsive Header (Zero Overlap on Mobile!) */}
+      <header className="sticky top-0 z-30 border-b border-[#243047] bg-[#0b0f19]/95 backdrop-blur">
+        <div className="max-w-6xl mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-2">
+          {/* Left: Brand + Season Switcher */}
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-violet-500 to-fuchsia-500 flex items-center justify-center shrink-0">
+              <Disc3 className="w-4 h-4 text-white" />
+            </div>
+            <span className="font-bold text-sm sm:text-base truncate hidden sm:inline">Playlist Game</span>
+            {seasons.length > 0 && (
+              <select
+                value={selectedSeasonId}
+                onChange={(e) => setSelectedSeasonId(e.target.value)}
+                aria-label="Select Season"
+                className="bg-[#111827] border border-[#243047] rounded-lg px-2 py-1 text-xs font-semibold text-violet-200 max-w-[145px] sm:max-w-[200px] truncate focus:outline-none"
+              >
+                {seasons.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+              </select>
+            )}
           </div>
-          <span className="font-bold text-base truncate hidden sm:inline">Playlist Game</span>
-          {seasons.length > 0 && (
-            <select
-              value={selectedSeasonId}
-              onChange={(e) => setSelectedSeasonId(e.target.value)}
-              className="bg-[#111827] border border-[#243047] rounded-lg px-2.5 py-1 text-xs font-semibold text-violet-200 focus:outline-none"
-            >
-              {seasons.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </select>
-          )}
-          <button
-            onClick={() => setShowNewSeasonModal(true)}
-            className="px-2.5 py-1 rounded-lg bg-violet-600/20 hover:bg-violet-600/35 text-violet-300 border border-violet-500/30 text-xs font-semibold flex items-center gap-1 shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5" /> New Season
-          </button>
-        </div>
 
-        <div className="flex items-center gap-1.5">
-          {[
-            { id: 'vote', label: 'Vote', icon: Vote },
-            { id: 'submit', label: 'Submit', icon: Music },
-            { id: 'results', label: 'Results', icon: BarChart3 },
-            { id: 'gm', label: 'GM', icon: Crown }
-          ].map(t => {
+          {/* Center: Desktop Nav */}
+          <nav className="hidden md:flex items-center gap-1 bg-[#111827] p-1 rounded-xl border border-[#243047]">
+            {navItems.map(t => {
+              const Icon = t.icon;
+              return (
+                <button
+                  key={t.id}
+                  onClick={() => setActiveTab(t.id)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                    activeTab === t.id ? 'bg-violet-600 text-white' : 'text-slate-400 hover:text-white hover:bg-[#1a2335]'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" /> {t.label}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Right: Profile Edit Chip + Sign Out */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {season && (
+              <button
+                onClick={() => {
+                  setProfileName(myPlayer?.name || (user.displayName || '').split(' ')[0] || '');
+                  setProfileEmoji(myPlayer?.emoji || '🎧');
+                  setShowProfileModal(true);
+                }}
+                title="Edit your player name & emoji"
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#111827] hover:bg-[#1a2335] border border-[#243047] text-xs font-semibold text-slate-100 max-w-[130px] sm:max-w-[180px]"
+              >
+                <span className="text-sm leading-none">{myPlayer?.emoji || '🎧'}</span>
+                <span className="truncate">{myPlayer?.name || 'Set Name'}</span>
+                <Edit3 className="w-3 h-3 text-slate-400 shrink-0" />
+              </button>
+            )}
+            <button onClick={logout} className="p-2 rounded-lg text-slate-400 hover:text-white" title="Sign out">
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Mobile Bottom Navigation Bar (Clean, Never Overlaps) */}
+      <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-[#0b0f19]/95 backdrop-blur border-t border-[#243047] px-2 py-1.5">
+        <div className={`grid ${navItems.length === 4 ? 'grid-cols-4' : 'grid-cols-3'} gap-1`}>
+          {navItems.map(t => {
             const Icon = t.icon;
+            const active = activeTab === t.id;
             return (
               <button
                 key={t.id}
                 onClick={() => setActiveTab(t.id)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors ${
-                  activeTab === t.id ? 'bg-violet-600 text-white' : 'text-slate-400 hover:text-white hover:bg-[#1a2335]'
+                className={`py-2 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition-colors ${
+                  active ? 'bg-violet-600/20 text-violet-300' : 'text-slate-400'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5" /> <span className="hidden sm:inline">{t.label}</span>
+                <Icon className="w-4 h-4" />
+                <span>{t.label}</span>
               </button>
             );
           })}
-          <button onClick={logout} className="p-2 rounded-lg text-slate-400 hover:text-white" title="Sign out">
-            <LogOut className="w-4 h-4" />
-          </button>
         </div>
-      </header>
+      </nav>
 
       <main className="max-w-6xl w-full mx-auto p-4 sm:p-6 space-y-5 flex-1">
         {errorBanner && (
@@ -596,13 +676,13 @@ export default function App() {
           </div>
         )}
 
-        {/* Empty State: No Seasons Yet */}
+        {/* First-Run Empty State (0 seasons) */}
         {seasons.length === 0 ? (
           <div className="max-w-lg mx-auto my-12 p-8 rounded-2xl bg-[#111827] border border-[#243047] text-center space-y-4">
             <Crown className="w-10 h-10 text-amber-400 mx-auto" />
             <h2 className="text-xl font-extrabold text-white">Welcome to Playlist Game!</h2>
             <p className="text-sm text-slate-400">
-              Your Firestore database is connected and ready. Create your first season right here—you’ll be assigned as Gamemaster automatically.
+              Create your first season to get started—you’ll be assigned as Gamemaster, and players will set their own name &amp; emoji when they sign in.
             </p>
             <button
               onClick={() => setShowNewSeasonModal(true)}
@@ -613,23 +693,6 @@ export default function App() {
           </div>
         ) : (
           <>
-            {/* Player Identity Claim Banner (if user signed in with Google but hasn't picked their roster name yet) */}
-            {season && !myPlayer && (
-              <div className="p-4 rounded-2xl bg-violet-950/40 border border-violet-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div>
-                  <p className="font-bold text-sm text-violet-100">Who are you in {season.name}?</p>
-                  <p className="text-xs text-violet-300/80">Click your name once to link it to your Google account ({user.email}).</p>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {(season.players || []).filter(p => !p.uid).map(p => (
-                    <button key={p.id} onClick={() => handleClaimPlayer(p.id)} className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold">
-                      {p.name}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
             {/* TAB 1: VOTE & PLAY */}
             {activeTab === 'vote' && activeRound && (
               <div className="space-y-4">
@@ -653,7 +716,9 @@ export default function App() {
                   <div className="space-y-1">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="px-2 py-0.5 rounded-full text-[11px] font-bold uppercase bg-violet-500/20 text-violet-300">{activeRound.status}</span>
-                      <span className="text-xs text-slate-400">Prompt by <strong className="text-slate-200">{activeRound.promptAuthorId}</strong></span>
+                      <span className="text-xs text-slate-400">
+                        Prompt by <strong className="text-slate-200">{resolvePlayer(activeRound.promptAuthorId).emoji} {resolvePlayer(activeRound.promptAuthorId).name}</strong>
+                      </span>
                       {activeRound.magicBoy?.enabled && (
                         <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/30">
                           ✨ Magic Boy (+{activeRound.magicBoy.bonusFirst}/+{activeRound.magicBoy.bonusSecond}/+{activeRound.magicBoy.bonusThird})
@@ -664,7 +729,7 @@ export default function App() {
                     <p className="text-sm text-slate-300">{activeRound.prompt}</p>
                   </div>
                   {activeRound.youtubeUrl && (
-                    <div className="flex gap-2">
+                    <div className="flex flex-wrap gap-2">
                       <a href={activeRound.youtubeUrl} target="_blank" rel="noreferrer" className="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-semibold flex items-center gap-1.5">
                         <Youtube className="w-4 h-4" /> YouTube
                       </a>
@@ -681,9 +746,9 @@ export default function App() {
                 {/* Sudden Death Card for this Round */}
                 {activeRound.suddenDeath && (
                   <div className="p-4 rounded-2xl bg-amber-950/30 border border-amber-500/40 space-y-3">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
                       <span className="font-bold text-sm text-amber-200 flex items-center gap-2">
-                        <Zap className="w-4 h-4 text-amber-400" /> Round {activeRound.number} Sudden Death ({activeRound.suddenDeath.tiedPlayerIds.join(' vs ')})
+                        <Zap className="w-4 h-4 text-amber-400" /> Round {activeRound.number} Sudden Death ({activeRound.suddenDeath.tiedPlayerIds.map(id => resolvePlayer(id).name).join(' vs ')})
                       </span>
                       <span className="text-xs font-semibold text-amber-300">{activeRound.suddenDeath.status}</span>
                     </div>
@@ -711,7 +776,7 @@ export default function App() {
                       </div>
                     )}
                     {activeRound.suddenDeath.status === 'RESOLVED' && (
-                      <p className="text-sm font-bold text-emerald-300">🏆 Sudden Death Winner: {activeRound.suddenDeath.winnerId}</p>
+                      <p className="text-sm font-bold text-emerald-300">🏆 Sudden Death Winner: {resolvePlayer(activeRound.suddenDeath.winnerId).emoji} {resolvePlayer(activeRound.suddenDeath.winnerId).name}</p>
                     )}
                   </div>
                 )}
@@ -750,6 +815,7 @@ export default function App() {
                     const score = (mySubmittedBallot || draftBallot)[song.id];
                     const vid = song.videoId || extractYouTubeId(song.url);
                     const canEdit = activeRound.status === 'VOTING' && !mySubmittedBallot && !isOwn;
+                    const submitter = resolvePlayer(song.playerId || song.playerUid);
                     return (
                       <div key={song.id} className={`p-3.5 rounded-xl bg-[#111827] border ${isOwn ? 'border-violet-500/40' : 'border-[#243047]'} flex flex-col sm:flex-row sm:items-center justify-between gap-3`}>
                         <div className="flex items-center gap-3 min-w-0">
@@ -758,17 +824,17 @@ export default function App() {
                           <div className="min-w-0">
                             <a href={song.url} target="_blank" rel="noreferrer" className="font-semibold text-sm text-white hover:text-violet-300 truncate block">{song.title}</a>
                             <p className="text-xs text-slate-400">
-                              {activeRound.status === 'REVEALED' ? `Submitted by ${song.playerId}` : isOwn ? 'Your submission (locked to X)' : 'Submitter hidden until reveal'}
+                              {activeRound.status === 'REVEALED' ? `Submitted by ${submitter.emoji} ${submitter.name}` : isOwn ? 'Your submission (locked to X)' : 'Submitter hidden until reveal'}
                             </p>
                           </div>
                         </div>
-                        <div className="flex gap-1.5 shrink-0">
+                        <div className="flex gap-1.5 shrink-0 self-end sm:self-center">
                           {isOwn ? (
                             <span className="px-3 py-1.5 rounded-lg bg-violet-500/20 text-violet-300 text-xs font-bold">X (Own)</span>
                           ) : activeRound.status === 'OPEN' ? (
                             <span className="text-xs text-slate-500">Awaiting start</span>
                           ) : [5, 3, 2, 1, 0].map(pts => {
-                            const bonus = getMagicBoyBonus(activeRound, myPlayer?.id, pts);
+                            const bonus = getMagicBoyBonus(activeRound, myPlayer?.id || user.uid, pts);
                             const active = score === pts;
                             return (
                               <button
@@ -856,7 +922,7 @@ export default function App() {
                 <div className="rounded-2xl bg-[#111827] border border-[#243047] overflow-hidden">
                   <div className="p-4 border-b border-[#243047] flex items-center justify-between">
                     <h2 className="font-bold text-base text-white flex items-center gap-2"><Trophy className="w-4 h-4 text-amber-400" /> Season Scoreboard</h2>
-                    <span className="text-xs text-slate-400">Sorted by Wins → Aggregate Points</span>
+                    <span className="text-xs text-slate-400">Wins → Aggregate Points</span>
                   </div>
                   <table className="w-full text-left border-collapse text-sm">
                     <thead className="bg-[#1a2335] text-[11px] uppercase text-slate-400">
@@ -871,7 +937,7 @@ export default function App() {
                       {seasonStandings.map((row, idx) => (
                         <tr key={row.player.id} className="border-t border-[#243047]/70">
                           <td className="py-2.5 px-4 font-bold text-slate-400">{idx + 1}</td>
-                          <td className="py-2.5 px-4 font-bold text-white">{row.player.name}</td>
+                          <td className="py-2.5 px-4 font-bold text-white">{row.player.emoji} {row.player.name}</td>
                           <td className="py-2.5 px-4 text-right font-extrabold text-emerald-400">{row.wins}</td>
                           <td className="py-2.5 px-4 text-right font-bold text-violet-300">{row.points}</td>
                         </tr>
@@ -888,7 +954,7 @@ export default function App() {
                       <div className="p-4 border-b border-[#243047] flex flex-wrap items-center justify-between gap-2">
                         <div>
                           <h3 className="font-bold text-sm text-white">Round {r.number}: {r.title}</h3>
-                          <p className="text-xs text-emerald-300">Winner: {stats.winningSongs.map(s => `${s.playerId} — ${s.title}`).join(' / ') || 'No votes yet'} ({stats.maxPts} pts)</p>
+                          <p className="text-xs text-emerald-300">Winner: {stats.winningSongs.map(s => `${resolvePlayer(s.playerId).name} — ${s.title}`).join(' / ') || 'No votes yet'} ({stats.maxPts} pts)</p>
                         </div>
                         <button onClick={() => copyDiscordRecap(r)} className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold flex items-center gap-1.5">
                           <Share2 className="w-3.5 h-3.5" /> Copy Discord Recap
@@ -903,17 +969,20 @@ export default function App() {
                             </tr>
                           </thead>
                           <tbody>
-                            {Object.entries(ballots).map(([voterKey, b]) => (
-                              <tr key={voterKey} className="border-t border-[#243047]/60">
-                                <td className="p-2 font-bold text-slate-200 whitespace-nowrap">{b.voterName || voterKey}</td>
-                                {(r.songs || []).map(s => {
-                                  const raw = b.scores?.[s.id];
-                                  const bonus = getMagicBoyBonus(r, voterKey, raw);
-                                  const eff = getEffectiveScore(r, voterKey, raw);
-                                  return <td key={s.id} className={`p-2 text-center border-l border-[#243047]/50 ${bonus > 0 ? 'text-fuchsia-300 font-bold' : ''}`}>{eff ?? '—'}{bonus > 0 ? '✨' : ''}</td>;
-                                })}
-                              </tr>
-                            ))}
+                            {Object.entries(ballots).map(([voterKey, b]) => {
+                              const vp = resolvePlayer(voterKey);
+                              return (
+                                <tr key={voterKey} className="border-t border-[#243047]/60">
+                                  <td className="p-2 font-bold text-slate-200 whitespace-nowrap">{vp.emoji} {vp.name}</td>
+                                  {(r.songs || []).map(s => {
+                                    const raw = b.scores?.[s.id];
+                                    const bonus = getMagicBoyBonus(r, voterKey, raw);
+                                    const eff = getEffectiveScore(r, voterKey, raw);
+                                    return <td key={s.id} className={`p-2 text-center border-l border-[#243047]/50 ${bonus > 0 ? 'text-fuchsia-300 font-bold' : ''}`}>{eff ?? '—'}{bonus > 0 ? '✨' : ''}</td>;
+                                  })}
+                                </tr>
+                              );
+                            })}
                           </tbody>
                           <tfoot>
                             <tr className="border-t-2 border-[#243047]">
@@ -926,7 +995,7 @@ export default function App() {
                             </tr>
                             <tr className="border-t border-[#243047]">
                               <td className="p-2 font-bold text-slate-400 bg-[#1a2335]">SUBMITTER</td>
-                              {(r.songs || []).map(s => <td key={s.id} className="p-2 text-center font-bold text-slate-300 bg-[#1a2335]/60">{s.playerId}</td>)}
+                              {(r.songs || []).map(s => <td key={s.id} className="p-2 text-center font-bold text-slate-300 bg-[#1a2335]/60">{resolvePlayer(s.playerId).short}</td>)}
                             </tr>
                           </tfoot>
                         </table>
@@ -937,131 +1006,201 @@ export default function App() {
               </div>
             )}
 
-            {/* TAB 4: GAMEMASTER */}
-            {activeTab === 'gm' && (
-              isGM ? (
-                <div className="space-y-5">
-                  <div className="p-5 rounded-2xl bg-[#111827] border border-[#243047] space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h2 className="font-bold text-lg text-white flex items-center gap-2"><Crown className="w-5 h-5 text-amber-400" /> Gamemaster Controls ({season.name})</h2>
+            {/* TAB 4: GAMEMASTER (Only GM can access & create new seasons) */}
+            {activeTab === 'gm' && isGM && (
+              <div className="space-y-5">
+                <div className="p-5 rounded-2xl bg-[#111827] border border-[#243047] space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="font-bold text-lg text-white flex items-center gap-2"><Crown className="w-5 h-5 text-amber-400" /> Gamemaster Controls ({season.name})</h2>
+                    <div className="flex flex-wrap gap-2">
+                      <button onClick={() => setShowNewSeasonModal(true)} className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-amber-950 text-xs font-bold flex items-center gap-1.5">
+                        <Plus className="w-4 h-4" /> New Season
+                      </button>
                       <button onClick={handleAddRound} className="px-3.5 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold flex items-center gap-1.5">
                         <Plus className="w-4 h-4" /> Add Round
                       </button>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <input value={newPlayerName} onChange={e => setNewPlayerName(e.target.value)} placeholder="Add player name..." className="px-3 py-1.5 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs text-white" />
-                      <button onClick={handleAddPlayer} className="px-3 py-1.5 rounded-xl bg-[#1a2335] border border-[#243047] text-xs font-semibold text-white">Add Player</button>
-                    </div>
                   </div>
 
-                  {/* Rounds List with Plain-Text Prompts + Magic Boy */}
-                  <div className="space-y-3">
-                    {rounds.map(r => {
-                      const mb = r.magicBoy || DEFAULT_MAGIC_BOY;
-                      return (
-                        <div key={r.id} className="p-4 rounded-2xl bg-[#111827] border border-[#243047] space-y-3">
-                          <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
-                            <input
-                              defaultValue={r.title}
-                              onBlur={e => handleUpdateRoundField(r, { title: e.target.value })}
-                              className="md:col-span-3 px-2.5 py-1.5 rounded-lg bg-[#0b0f19] border border-[#243047] text-xs font-semibold text-white"
-                            />
-                            <select
-                              value={r.promptAuthorId || ''}
-                              onChange={e => handleUpdateRoundField(r, { promptAuthorId: e.target.value })}
-                              className="md:col-span-2 px-2 py-1.5 rounded-lg bg-[#0b0f19] border border-[#243047] text-xs text-slate-200"
-                            >
-                              {(season.players || []).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-                            </select>
-                            <input
-                              defaultValue={r.prompt}
-                              onBlur={e => handleUpdateRoundField(r, { prompt: e.target.value })}
-                              className="md:col-span-4 px-2.5 py-1.5 rounded-lg bg-[#0b0f19] border border-[#243047] text-xs text-slate-300"
-                            />
-                            <div className="md:col-span-3 flex flex-wrap gap-1.5 justify-end">
-                              {r.status === 'OPEN' && (
-                                <>
-                                  <button onClick={() => handleStartRound(r, false)} className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1">
-                                    <Play className="w-3.5 h-3.5" /> Start + YT
-                                  </button>
-                                  <button onClick={() => handleStartRound(r, true)} className="px-2.5 py-1.5 rounded-lg bg-[#1a2335] border border-[#243047] text-slate-300 text-xs font-semibold" title="Start voting using a quick YouTube queue without OAuth">
-                                    Start (No API)
-                                  </button>
-                                </>
-                              )}
-                              {r.status === 'VOTING' && (
-                                <button onClick={() => handleRevealRound(r)} className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold flex items-center gap-1">
-                                  <Eye className="w-3.5 h-3.5" /> Reveal
-                                </button>
-                              )}
-                              {r.status === 'REVEALED' && <span className="text-xs text-emerald-400 font-semibold">Revealed</span>}
-                            </div>
-                          </div>
+                  {/* Joined Players Roster + Reassign GM */}
+                  <div className="space-y-2 pt-2 border-t border-[#243047]/70">
+                    <p className="text-xs font-semibold text-slate-400">Joined Players ({(season.players || []).length}) — players set &amp; edit their own name + emoji when they sign in</p>
+                    <div className="flex flex-wrap gap-2">
+                      {(season.players || []).map(p => (
+                        <div key={p.id} className="px-2.5 py-1.5 rounded-xl bg-[#0b0f19] border border-[#243047] flex items-center gap-2 text-xs">
+                          <span>{p.emoji || '🎧'} <strong>{p.name}</strong></span>
+                          {p.uid === season.gamemasterUid && <span className="text-[10px] font-bold text-amber-400">GM</span>}
+                          {p.uid && p.uid !== season.gamemasterUid && (
+                            <button
+                              onClick={() => updateDoc(doc(db, 'seasons', season.id), { gamemasterUid: p.uid }).then(() => notify(`Assigned ${p.name} as GM.`, 'success'))}
+                              className="text-[10px] text-violet-300 hover:underline"
+                            >Make GM</button>
+                          )}
+                          {p.uid !== user.uid && (
+                            <button onClick={() => handleRemovePlayer(p.id)} className="text-slate-500 hover:text-rose-400" title="Remove player">
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
 
-                          <div className="pt-2 border-t border-[#243047]/60 flex flex-wrap items-center gap-3 text-xs">
-                            <span className="text-slate-400">🎵 {(r.songs || []).length} songs</span>
-                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={Boolean(mb.enabled)}
-                                onChange={e => handleUpdateRoundField(r, { magicBoy: { ...mb, enabled: e.target.checked } })}
-                              />
-                              <span className="text-fuchsia-300 font-semibold flex items-center gap-1"><Sparkles className="w-3.5 h-3.5" /> Magic Boy ({r.promptAuthorId})</span>
-                            </label>
-                            {mb.enabled && (
-                              <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                                <label>1st +<input type="number" min="0" value={mb.bonusFirst} onChange={e => handleUpdateRoundField(r, { magicBoy: { ...mb, bonusFirst: Number(e.target.value) || 0 } })} className="w-12 ml-1 px-1 py-0.5 rounded bg-[#0b0f19] border border-[#243047] text-center" /></label>
-                                <label>2nd +<input type="number" min="0" value={mb.bonusSecond} onChange={e => handleUpdateRoundField(r, { magicBoy: { ...mb, bonusSecond: Number(e.target.value) || 0 } })} className="w-12 ml-1 px-1 py-0.5 rounded bg-[#0b0f19] border border-[#243047] text-center" /></label>
-                                <label>3rd +<input type="number" min="0" value={mb.bonusThird} onChange={e => handleUpdateRoundField(r, { magicBoy: { ...mb, bonusThird: Number(e.target.value) || 0 } })} className="w-12 ml-1 px-1 py-0.5 rounded bg-[#0b0f19] border border-[#243047] text-center" /></label>
-                              </div>
+                {/* Rounds List with Plain-Text Prompts + Magic Boy */}
+                <div className="space-y-3">
+                  {rounds.map(r => {
+                    const mb = r.magicBoy || DEFAULT_MAGIC_BOY;
+                    return (
+                      <div key={r.id} className="p-4 rounded-2xl bg-[#111827] border border-[#243047] space-y-3">
+                        <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
+                          <input
+                            defaultValue={r.title}
+                            onBlur={e => handleUpdateRoundField(r, { title: e.target.value })}
+                            className="md:col-span-3 px-2.5 py-1.5 rounded-lg bg-[#0b0f19] border border-[#243047] text-xs font-semibold text-white"
+                          />
+                          <select
+                            value={r.promptAuthorId || ''}
+                            onChange={e => handleUpdateRoundField(r, { promptAuthorId: e.target.value })}
+                            className="md:col-span-2 px-2 py-1.5 rounded-lg bg-[#0b0f19] border border-[#243047] text-xs text-slate-200"
+                          >
+                            {(season.players || []).map(p => <option key={p.id} value={p.id}>{p.emoji || '🎧'} {p.name}</option>)}
+                          </select>
+                          <input
+                            defaultValue={r.prompt}
+                            onBlur={e => handleUpdateRoundField(r, { prompt: e.target.value })}
+                            className="md:col-span-4 px-2.5 py-1.5 rounded-lg bg-[#0b0f19] border border-[#243047] text-xs text-slate-300"
+                          />
+                          <div className="md:col-span-3 flex flex-wrap gap-1.5 justify-end">
+                            {r.status === 'OPEN' && (
+                              <>
+                                <button onClick={() => handleStartRound(r, false)} className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1">
+                                  <Play className="w-3.5 h-3.5" /> Start + YT
+                                </button>
+                                <button onClick={() => handleStartRound(r, true)} className="px-2.5 py-1.5 rounded-lg bg-[#1a2335] border border-[#243047] text-slate-300 text-xs font-semibold">
+                                  Start (No API)
+                                </button>
+                              </>
                             )}
+                            {r.status === 'VOTING' && (
+                              <button onClick={() => handleRevealRound(r)} className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold flex items-center gap-1">
+                                <Eye className="w-3.5 h-3.5" /> Reveal
+                              </button>
+                            )}
+                            {r.status === 'REVEALED' && <span className="text-xs text-emerald-400 font-semibold">Revealed</span>}
                           </div>
                         </div>
-                      );
-                    })}
-                  </div>
 
-                  {/* Round-Linked Sudden Death Launcher */}
-                  <div className="p-5 rounded-2xl bg-[#111827] border border-[#243047] space-y-3">
-                    <h3 className="font-bold text-sm text-white flex items-center gap-2"><Zap className="w-4 h-4 text-amber-400" /> Sudden Death Tiebreaker</h3>
-                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
-                      <select value={sdForm.roundId || activeRound?.id || ''} onChange={e => setSdForm(p => ({ ...p, roundId: e.target.value }))} className="px-2.5 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs">
-                        {rounds.map(r => <option key={r.id} value={r.id}>Round {r.number}: {r.title}</option>)}
-                      </select>
-                      <select value={sdForm.p1 || season.players?.[0]?.id || ''} onChange={e => setSdForm(p => ({ ...p, p1: e.target.value }))} className="px-2.5 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs">
-                        {(season.players || []).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-                      </select>
-                      <select value={sdForm.p2 || season.players?.[1]?.id || ''} onChange={e => setSdForm(p => ({ ...p, p2: e.target.value }))} className="px-2.5 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs">
-                        {(season.players || []).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-                      </select>
-                      <button onClick={handleLaunchSuddenDeath} className="px-3 py-2 rounded-xl bg-amber-500 text-amber-950 font-bold text-xs">Launch Tiebreaker</button>
-                    </div>
-                    {rounds.filter(r => r.suddenDeath).map(r => (
-                      <div key={r.id} className="p-2.5 rounded-xl bg-[#0b0f19] border border-[#243047] flex items-center justify-between text-xs">
-                        <span>R{r.number}: {r.suddenDeath.tiedPlayerIds.join(' vs ')} ({r.suddenDeath.status})</span>
-                        <div className="flex gap-1.5">
-                          {r.suddenDeath.status === 'VOTING' && <button onClick={() => handleResolveSd(r)} className="px-2.5 py-1 rounded bg-emerald-600 text-white font-semibold">Resolve</button>}
-                          <button onClick={() => handleUpdateRoundField(r, { suddenDeath: null })} className="px-2.5 py-1 rounded bg-rose-600/20 text-rose-300 font-semibold">Clear</button>
+                        <div className="pt-2 border-t border-[#243047]/60 flex flex-wrap items-center gap-3 text-xs">
+                          <span className="text-slate-400">🎵 {(r.songs || []).length} songs</span>
+                          <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(mb.enabled)}
+                              onChange={e => handleUpdateRoundField(r, { magicBoy: { ...mb, enabled: e.target.checked } })}
+                            />
+                            <span className="text-fuchsia-300 font-semibold flex items-center gap-1">
+                              <Sparkles className="w-3.5 h-3.5" /> Magic Boy ({resolvePlayer(r.promptAuthorId).name})
+                            </span>
+                          </label>
+                          {mb.enabled && (
+                            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                              <label>1st +<input type="number" min="0" value={mb.bonusFirst} onChange={e => handleUpdateRoundField(r, { magicBoy: { ...mb, bonusFirst: Number(e.target.value) || 0 } })} className="w-12 ml-1 px-1 py-0.5 rounded bg-[#0b0f19] border border-[#243047] text-center" /></label>
+                              <label>2nd +<input type="number" min="0" value={mb.bonusSecond} onChange={e => handleUpdateRoundField(r, { magicBoy: { ...mb, bonusSecond: Number(e.target.value) || 0 } })} className="w-12 ml-1 px-1 py-0.5 rounded bg-[#0b0f19] border border-[#243047] text-center" /></label>
+                              <label>3rd +<input type="number" min="0" value={mb.bonusThird} onChange={e => handleUpdateRoundField(r, { magicBoy: { ...mb, bonusThird: Number(e.target.value) || 0 } })} className="w-12 ml-1 px-1 py-0.5 rounded bg-[#0b0f19] border border-[#243047] text-center" /></label>
+                            </div>
+                          )}
                         </div>
                       </div>
-                    ))}
+                    );
+                  })}
+                </div>
+
+                {/* Round-Linked Sudden Death Launcher */}
+                <div className="p-5 rounded-2xl bg-[#111827] border border-[#243047] space-y-3">
+                  <h3 className="font-bold text-sm text-white flex items-center gap-2"><Zap className="w-4 h-4 text-amber-400" /> Sudden Death Tiebreaker</h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                    <select value={sdForm.roundId || activeRound?.id || ''} onChange={e => setSdForm(p => ({ ...p, roundId: e.target.value }))} className="px-2.5 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs">
+                      {rounds.map(r => <option key={r.id} value={r.id}>Round {r.number}: {r.title}</option>)}
+                    </select>
+                    <select value={sdForm.p1 || season.players?.[0]?.id || ''} onChange={e => setSdForm(p => ({ ...p, p1: e.target.value }))} className="px-2.5 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs">
+                      {(season.players || []).map(p => <option key={p.id} value={p.id}>{p.emoji || '🎧'} {p.name}</option>)}
+                    </select>
+                    <select value={sdForm.p2 || season.players?.[1]?.id || ''} onChange={e => setSdForm(p => ({ ...p, p2: e.target.value }))} className="px-2.5 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs">
+                      {(season.players || []).map(p => <option key={p.id} value={p.id}>{p.emoji || '🎧'} {p.name}</option>)}
+                    </select>
+                    <button onClick={handleLaunchSuddenDeath} className="px-3 py-2 rounded-xl bg-amber-500 text-amber-950 font-bold text-xs">Launch Tiebreaker</button>
                   </div>
+                  {rounds.filter(r => r.suddenDeath).map(r => (
+                    <div key={r.id} className="p-2.5 rounded-xl bg-[#0b0f19] border border-[#243047] flex items-center justify-between text-xs">
+                      <span>R{r.number}: {r.suddenDeath.tiedPlayerIds.map(id => resolvePlayer(id).name).join(' vs ')} ({r.suddenDeath.status})</span>
+                      <div className="flex gap-1.5">
+                        {r.suddenDeath.status === 'VOTING' && <button onClick={() => handleResolveSd(r)} className="px-2.5 py-1 rounded bg-emerald-600 text-white font-semibold">Resolve</button>}
+                        <button onClick={() => handleUpdateRoundField(r, { suddenDeath: null })} className="px-2.5 py-1 rounded bg-rose-600/20 text-rose-300 font-semibold">Clear</button>
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              ) : (
-                <div className="p-8 rounded-2xl bg-[#111827] border border-[#243047] text-center text-sm text-slate-400">
-                  Only the assigned Gamemaster can edit settings for <strong>{season.name}</strong>.
-                </div>
-              )
+              </div>
             )}
           </>
         )}
       </main>
 
-      {/* New Season Modal */}
+      {/* Player Profile Setup / Edit Modal (Self-Service Name + Emoji!) */}
+      {showProfileModal && season && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <form onSubmit={handleSaveProfile} className="max-w-md w-full bg-[#111827] border border-[#243047] rounded-2xl p-6 space-y-4 shadow-2xl">
+            <div>
+              <h3 className="text-lg font-extrabold text-white">{myPlayer ? 'Edit Your Player Profile' : `Join ${season.name}`}</h3>
+              <p className="text-xs text-slate-400 mt-0.5">Type your player name and pick an emoji avatar. You can edit this anytime.</p>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">Player Name</label>
+              <input
+                required
+                maxLength={24}
+                value={profileName}
+                onChange={e => setProfileName(e.target.value)}
+                placeholder="e.g., Granite, Worm, Scott..."
+                className="w-full px-3 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-sm text-white focus:outline-none focus:border-violet-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1.5">Pick an Emoji Avatar</label>
+              <div className="grid grid-cols-8 gap-1.5">
+                {EMOJI_CHOICES.map(em => (
+                  <button
+                    key={em}
+                    type="button"
+                    onClick={() => setProfileEmoji(em)}
+                    className={`h-9 rounded-lg text-lg flex items-center justify-center border transition-all ${
+                      profileEmoji === em ? 'bg-violet-600/30 border-violet-400 scale-105' : 'bg-[#0b0f19] border-[#243047] hover:border-slate-500'
+                    }`}
+                  >
+                    {em}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              {myPlayer && (
+                <button type="button" onClick={() => setShowProfileModal(false)} className="px-4 py-2 rounded-xl bg-[#1a2335] text-xs font-semibold text-slate-300">Cancel</button>
+              )}
+              <button type="submit" className="px-5 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-bold text-white">
+                {myPlayer ? 'Save Profile' : 'Join Season'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* New Season Modal (GM Only) */}
       {showNewSeasonModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <form onSubmit={handleCreateSeason} className="max-w-md w-full bg-[#111827] border border-[#243047] rounded-2xl p-6 space-y-4">
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <form onSubmit={handleCreateSeason} className="max-w-md w-full bg-[#111827] border border-[#243047] rounded-2xl p-6 space-y-4 shadow-2xl">
             <h3 className="text-lg font-extrabold text-white">Create New Season</h3>
+            <p className="text-xs text-slate-400">Players will enter their own name and pick an emoji avatar the first time they sign in.</p>
             <div>
               <label className="block text-xs text-slate-400 mb-1">Season Name</label>
               <input required value={newSeasonName} onChange={e => setNewSeasonName(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-sm text-white" />
@@ -1069,10 +1208,6 @@ export default function App() {
             <div>
               <label className="block text-xs text-slate-400 mb-1">Number of Rounds</label>
               <input type="number" min="1" max="30" value={newSeasonRounds} onChange={e => setNewSeasonRounds(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-sm text-white" />
-            </div>
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">Player Roster (comma-separated)</label>
-              <textarea rows={3} value={newSeasonPlayers} onChange={e => setNewSeasonPlayers(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs text-white" />
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setShowNewSeasonModal(false)} className="px-4 py-2 rounded-xl bg-[#1a2335] text-xs font-semibold text-slate-300">Cancel</button>
@@ -1084,7 +1219,7 @@ export default function App() {
 
       {/* Toast */}
       {toast && (
-        <div className="fixed bottom-4 right-4 z-50 px-4 py-2.5 rounded-xl bg-[#111827] border border-violet-500/40 text-xs font-semibold text-white shadow-xl">
+        <div className="fixed bottom-20 md:bottom-4 right-4 z-50 px-4 py-2.5 rounded-xl bg-[#111827] border border-violet-500/40 text-xs font-semibold text-white shadow-xl">
           {toast.msg}
         </div>
       )}

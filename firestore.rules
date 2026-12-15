@@ -2,17 +2,34 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     function isSignedIn() { return request.auth != null; }
+    function isSeasonGM(seasonId) {
+      return isSignedIn() &&
+        get(/databases/$(database)/documents/seasons/$(seasonId)).data.gamemasterUid == request.auth.uid;
+    }
 
     match /seasons/{seasonId} {
       allow read: if isSignedIn();
-      allow write: if isSignedIn();
+      // Creating a season requires setting yourself as gamemasterUid;
+      // updating players array is allowed for self-service profile join/edit, other edits GM-only
+      allow create: if isSignedIn() && request.resource.data.gamemasterUid == request.auth.uid;
+      allow update: if isSignedIn() && (
+        resource.data.gamemasterUid == request.auth.uid ||
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['players'])
+      );
+      allow delete: if isSeasonGM(seasonId);
 
       match /rounds/{roundId} {
         allow read: if isSignedIn();
-        allow write: if isSignedIn();
+        allow create, delete: if isSeasonGM(seasonId);
+        // GM can edit anything; players can update songs while OPEN or suddenDeath votes/submissions
+        allow update: if isSeasonGM(seasonId) || (
+          isSignedIn() && (
+            (resource.data.status == 'OPEN' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['songs'])) ||
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['suddenDeath'])
+          )
+        );
 
-        // Players can only read their own ballot while status == 'VOTING',
-        // and everyone can read all ballots once status == 'REVEALED'.
+        // Ballots stay hidden from other players until status == 'REVEALED'
         match /ballots/{voterUid} {
           allow read: if isSignedIn() && (
             request.auth.uid == voterUid ||
