@@ -1,0 +1,28 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() { return request.auth != null; }
+
+    match /seasons/{seasonId} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn();
+
+      match /rounds/{roundId} {
+        allow read: if isSignedIn();
+        allow write: if isSignedIn();
+
+        // Players can only read their own ballot while status == 'VOTING',
+        // and everyone can read all ballots once status == 'REVEALED'.
+        match /ballots/{voterUid} {
+          allow read: if isSignedIn() && (
+            request.auth.uid == voterUid ||
+            get(/databases/$(database)/documents/seasons/$(seasonId)/rounds/$(roundId)).data.status == 'REVEALED'
+          );
+          allow create, update: if isSignedIn() &&
+            request.auth.uid == voterUid &&
+            get(/databases/$(database)/documents/seasons/$(seasonId)/rounds/$(roundId)).data.status == 'VOTING';
+        }
+      }
+    }
+  }
+}
