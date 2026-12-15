@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
   addDoc,
+  arrayUnion,
   collection,
   doc,
   getDoc,
@@ -470,6 +471,9 @@ export default function App() {
       scores: finalScores,
       submittedAt: new Date().toISOString()
     });
+    await updateDoc(doc(db, 'seasons', season.id, 'rounds', activeRound.id), {
+      votedUids: arrayUnion(user.uid)
+    }).catch(() => {});
     setDraftBallot(finalScores);
     setMySubmittedBallot(finalScores);
     notify('Ballot submitted and locked in!', 'success');
@@ -805,6 +809,38 @@ export default function App() {
                   </div>
                 )}
 
+                {activeRound.status === 'VOTING' && (() => {
+                  const votedSet = new Set(activeRound.votedUids || []);
+                  if (mySubmittedBallot) votedSet.add(user.uid);
+                  const hasVoted = (p) => votedSet.has(p.uid) || votedSet.has(p.id);
+                  const votedPlayers = (season.players || []).filter(hasVoted);
+                  const missingVoters = (season.players || []).filter(p => !hasVoted(p));
+                  return (
+                    <div className="p-4 rounded-2xl bg-[#111827] border border-[#243047] grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 mb-2">Voted ({votedPlayers.length})</p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {votedPlayers.length ? votedPlayers.map(p => (
+                            <span key={p.id} className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-200 text-xs font-semibold">
+                              {p.emoji || '🎧'} {p.name}
+                            </span>
+                          )) : <span className="text-xs text-slate-500">No ballots submitted yet.</span>}
+                        </div>
+                      </div>
+                      <div>
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-amber-400 mb-2">Still Needs to Vote ({missingVoters.length})</p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {missingVoters.length ? missingVoters.map(p => (
+                            <span key={p.id} className="px-2.5 py-1 rounded-lg bg-[#1a2335] border border-[#243047] text-slate-300 text-xs font-semibold">
+                              {p.emoji || '🎧'} {p.name}
+                            </span>
+                          )) : <span className="text-xs text-emerald-300 font-semibold">All ballots are in! Ready to reveal.</span>}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {mySubmittedBallot ? (
                   <div className="p-4 rounded-xl bg-emerald-950/40 border border-emerald-500/40 text-sm text-emerald-200 flex items-center gap-2">
                     <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
@@ -973,10 +1009,20 @@ export default function App() {
                   const locked = r.status !== 'OPEN';
                   return (
                     <div key={r.id} className="p-4 rounded-2xl bg-[#111827] border border-[#243047] flex flex-col lg:flex-row lg:items-center gap-3">
-                      <div className="lg:w-1/3">
+                      <div className="lg:w-1/3 space-y-1">
                         <p className="text-xs font-bold text-violet-400">ROUND {r.number} • {r.status}</p>
                         <p className="font-bold text-sm text-white">{r.title}</p>
                         <p className="text-xs text-slate-400">{r.prompt}</p>
+                        {!locked && (() => {
+                          const subList = r.songs || [];
+                          const missing = (season.players || []).filter(p => !subList.some(s => s.playerUid === p.uid || s.playerId === p.id));
+                          return (
+                            <p className="text-[11px] text-slate-400 pt-1">
+                              <span className="text-emerald-400 font-semibold">{subList.length}/{(season.players || []).length} in</span>
+                              {missing.length > 0 ? ` • Waiting on: ${missing.map(p => p.name).join(', ')}` : ' • Everyone submitted!'}
+                            </p>
+                          );
+                        })()}
                       </div>
                       <div className="flex-1 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                         {vid && (

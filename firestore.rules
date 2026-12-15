@@ -25,6 +25,7 @@ service cloud.firestore {
         allow update: if isSeasonGM(seasonId) || (
           isSignedIn() && (
             (resource.data.status == 'OPEN' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['songs'])) ||
+            (resource.data.status == 'VOTING' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votedUids'])) ||
             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['suddenDeath'])
           )
         );
