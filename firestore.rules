@@ -26,7 +26,11 @@ service cloud.firestore {
         allow update: if isSeasonGM(seasonId) || (
           isSignedIn() && (
             (resource.data.status == 'OPEN' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['songs'])) ||
+            (resource.data.status == 'VOTING' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votedUids', 'voterManners'])) ||
             (resource.data.status == 'VOTING' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votedUids'])) ||
+            (resource.data.status == 'VOTING' &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votedUids', 'voterManners', 'status', 'allVotedAt']) &&
+              request.resource.data.status == 'LOCKED') ||
             (resource.data.status == 'VOTING' &&
               request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votedUids', 'status', 'allVotedAt']) &&
               request.resource.data.status == 'LOCKED') ||

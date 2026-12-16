@@ -14,6 +14,7 @@ import {
   updateDoc
 } from 'firebase/firestore';
 import {
+  AlertTriangle,
   BarChart3,
   CheckCircle2,
   Copy,
@@ -99,6 +100,8 @@ export default function App() {
   const [draftBallot, setDraftBallot] = useState({});
   const [mySubmittedBallot, setMySubmittedBallot] = useState(null);
   const [isEditingBallot, setIsEditingBallot] = useState(false);
+  const [voteManner, setVoteManner] = useState('');
+  const [otherSeasonSongs, setOtherSeasonSongs] = useState([]);
   const [allRevealedBallots, setAllRevealedBallots] = useState({});
   const [gmLockedBallots, setGmLockedBallots] = useState({});
 
@@ -221,6 +224,78 @@ export default function App() {
 
   const activeRound = useMemo(() => rounds.find(r => r.id === activeRoundId) || rounds[0] || null, [rounds, activeRoundId]);
 
+  // Fetch all songs from other seasons for cross-season duplicate verification
+  useEffect(() => {
+    if (!user || !seasons.length) { setOtherSeasonSongs([]); return; }
+    const others = seasons.filter(s => s.id !== selectedSeasonId);
+    if (!others.length) { setOtherSeasonSongs([]); return; }
+    Promise.all(
+      others.map(async (s) => {
+        try {
+          const snap = await getDocs(collection(db, 'seasons', s.id, 'rounds'));
+          const items = [];
+          snap.docs.forEach(d => {
+            const rd = d.data();
+            (rd.songs || []).forEach(song => {
+              items.push({
+                seasonId: s.id,
+                seasonName: s.name,
+                roundId: d.id,
+                roundNumber: rd.number,
+                songId: song.id,
+                playerUid: song.playerUid,
+                playerId: song.playerId,
+                videoId: song.videoId || extractYouTubeId(song.url),
+                title: song.title || ''
+              });
+            });
+          });
+          return items;
+        } catch {
+          return [];
+        }
+      })
+    ).then(arrays => setOtherSeasonSongs(arrays.flat()));
+  }, [user, seasons, selectedSeasonId]);
+
+  // Combined index of all songs across every round of every season (live for current season + fetched for other seasons)
+  const allSongsIndex = useMemo(() => {
+    const current = [];
+    rounds.forEach(rd => {
+      (rd.songs || []).forEach(song => {
+        current.push({
+          seasonId: selectedSeasonId,
+          seasonName: season?.name || 'Current Season',
+          roundId: rd.id,
+          roundNumber: rd.number,
+          songId: song.id,
+          playerUid: song.playerUid,
+          playerId: song.playerId,
+          videoId: song.videoId || extractYouTubeId(song.url),
+          title: song.title || ''
+        });
+      });
+    });
+    return [...current, ...otherSeasonSongs];
+  }, [rounds, selectedSeasonId, season?.name, otherSeasonSongs]);
+
+  function checkSubmissionDuplicate(roundId, title, url) {
+    const vid = extractYouTubeId(url);
+    const normTitle = (title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const others = allSongsIndex.filter(item => {
+      const isMyOwnInThisRound =
+        item.seasonId === selectedSeasonId &&
+        item.roundId === roundId &&
+        (item.playerUid === user?.uid || (myPlayer && item.playerId === myPlayer.id));
+      return !isMyOwnInThisRound;
+    });
+    const exactMatch = vid ? others.find(item => item.videoId && item.videoId === vid) : null;
+    const titleMatch = (!exactMatch && normTitle)
+      ? others.find(item => item.title.trim().toLowerCase().replace(/\s+/g, ' ') === normTitle)
+      : null;
+    return { exactMatch, titleMatch };
+  }
+
   // 4. Load my ballot + revealed ballots
   useEffect(() => {
     setIsEditingBallot(false);
@@ -229,8 +304,10 @@ export default function App() {
       .then((snap) => {
         if (snap.exists()) {
           setMySubmittedBallot(snap.data().scores || {});
+          setVoteManner(snap.data().manner || '');
         } else {
           setMySubmittedBallot(null);
+          setVoteManner('');
           const init = {};
           (activeRound.songs || []).forEach(s => {
             if (s.playerUid === user.uid || (myPlayer && s.playerId === myPlayer.id)) init[s.id] = 'X';
@@ -399,6 +476,12 @@ export default function App() {
     if (!title) { notify('Please enter a song title.', 'error'); return; }
     if (!videoId) { notify('Please paste a valid YouTube or YouTube Music link.', 'error'); return; }
 
+    const { exactMatch } = checkSubmissionDuplicate(round.id, title, url);
+    if (exactMatch) {
+      notify('Warning: this song has already been submitted.', 'error');
+      return;
+    }
+
     const playerId = myPlayer?.id || user.uid;
     const others = (round.songs || []).filter(s => s.playerUid !== user.uid && s.playerId !== playerId);
     const cleanUrl = cleanYouTubeUrl(url, videoId);
@@ -519,10 +602,12 @@ export default function App() {
     songs.forEach(s => {
       if (isOwnSong(s)) finalScores[s.id] = 'X';
     });
+    const cleanManner = voteManner.trim();
     await setDoc(doc(db, 'seasons', season.id, 'rounds', activeRound.id, 'ballots', user.uid), {
       voterUid: user.uid,
       voterPlayerId: myPlayer?.id || user.uid,
       voterName: myPlayer?.name || user.displayName || user.email,
+      manner: cleanManner,
       scores: finalScores,
       submittedAt: new Date().toISOString()
     });
@@ -533,9 +618,10 @@ export default function App() {
       participants.length > 0 &&
       participants.every(p => nextVotedSet.has(p.uid) || nextVotedSet.has(p.id));
 
+    const nextManners = { ...(activeRound.voterManners || {}), [user.uid]: cleanManner };
     const roundUpdate = allParticipantsVoted
-      ? { votedUids: arrayUnion(user.uid), status: 'LOCKED', allVotedAt: new Date().toISOString() }
-      : { votedUids: arrayUnion(user.uid) };
+      ? { votedUids: arrayUnion(user.uid), voterManners: nextManners, status: 'LOCKED', allVotedAt: new Date().toISOString() }
+      : { votedUids: arrayUnion(user.uid), voterManners: nextManners };
 
     await updateDoc(doc(db, 'seasons', season.id, 'rounds', activeRound.id), roundUpdate).catch(() => {});
     const wasResubmit = Boolean(mySubmittedBallot);
@@ -1065,11 +1151,23 @@ export default function App() {
                       <div>
                         <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 mb-2">Voted ({votedPlayers.length}/{participants.length})</p>
                         <div className="flex flex-wrap gap-1.5">
-                          {votedPlayers.length ? votedPlayers.map(p => (
-                            <span key={p.id} className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-200 text-xs font-semibold">
-                              {p.emoji || '🎧'} {p.name}
-                            </span>
-                          )) : <span className="text-xs text-slate-500">No ballots submitted yet.</span>}
+                          {votedPlayers.length ? votedPlayers.map(p => {
+                            const manner = (activeRound.voterManners && (activeRound.voterManners[p.uid] || activeRound.voterManners[p.id])) || '';
+                            const tooltipText = manner ? `${p.name} submitted ${manner}` : `${p.name} submitted their vote`;
+                            return (
+                              <span
+                                key={p.id}
+                                title={tooltipText}
+                                tabIndex={0}
+                                className="relative group px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-200 text-xs font-semibold cursor-help inline-flex items-center gap-1"
+                              >
+                                {p.emoji || '🎧'} {p.name}
+                                <span className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus:opacity-100 transition-opacity absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 px-2.5 py-1 rounded-lg bg-[#0b0f19] border border-violet-500/50 text-[11px] font-medium text-violet-100 whitespace-nowrap shadow-xl z-20">
+                                  {tooltipText}
+                                </span>
+                              </span>
+                            );
+                          }) : <span className="text-xs text-slate-500">No ballots submitted yet.</span>}
                         </div>
                       </div>
                       <div>
@@ -1143,7 +1241,22 @@ export default function App() {
                     )}
                   </div>
                 ) : activeRound.status === 'VOTING' && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 p-3.5 rounded-xl bg-[#111827] border border-[#243047]">
+                  <div className="space-y-3 p-4 rounded-xl bg-[#111827] border border-[#243047]">
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                      <label htmlFor="voteMannerInput" className="text-xs font-semibold text-violet-200 shrink-0">
+                        In what manner are you submitting this vote?
+                      </label>
+                      <input
+                        id="voteMannerInput"
+                        type="text"
+                        maxLength={40}
+                        value={voteManner}
+                        onChange={e => setVoteManner(e.target.value)}
+                        placeholder="e.g., begrudgingly, triumphantly, enthusiastically..."
+                        className="flex-1 px-3 py-1.5 rounded-lg bg-[#0b0f19] border border-[#243047] text-xs text-white placeholder-slate-500 focus:outline-none focus:border-violet-500"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#243047]/70">
                     <span className="text-xs text-slate-400">
                       {isEditingBallot ? 'Editing unlocked — adjust your scores and click Resubmit Ballot.' : '5 = 1st • 3 = 2nd • 2 = 3rd • 1 = Others • 0 = Heard Before • X = Own'}
                     </span>
@@ -1174,6 +1287,7 @@ export default function App() {
                       <button onClick={handleSubmitBallot} className="px-4 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold">
                         {isEditingBallot ? 'Resubmit Ballot' : 'Submit Ballot'}
                       </button>
+                    </div>
                     </div>
                   </div>
                 )}
@@ -1316,8 +1430,10 @@ export default function App() {
                   const val = subInputs[r.id] || { title: existing?.title || '', url: existing?.url || '' };
                   const vid = extractYouTubeId(val.url);
                   const locked = r.status !== 'OPEN';
+                  const { exactMatch, titleMatch } = !locked ? checkSubmissionDuplicate(r.id, val.title, val.url) : { exactMatch: null, titleMatch: null };
                   return (
-                    <div key={r.id} className="p-4 rounded-2xl bg-[#111827] border border-[#243047] flex flex-col lg:flex-row lg:items-center gap-3">
+                    <div key={r.id} className="p-4 rounded-2xl bg-[#111827] border border-[#243047] space-y-2.5">
+                    <div className="flex flex-col lg:flex-row lg:items-center gap-3">
                       <div className="lg:w-1/3 space-y-1">
                         <p className="text-xs font-bold text-violet-400">ROUND {r.number} • {r.status}</p>
                         <p className="font-bold text-sm text-white">{r.title}</p>
@@ -1361,12 +1477,34 @@ export default function App() {
                               placeholder="YouTube or YT Music URL"
                               className="flex-1 px-3 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs text-white"
                             />
-                            <button onClick={() => handleSaveSubmission(r)} className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold">
+                            <button
+                              onClick={() => handleSaveSubmission(r)}
+                              className={`px-4 py-2 rounded-xl text-white text-xs font-semibold ${exactMatch ? 'bg-rose-700 hover:bg-rose-600' : 'bg-violet-600 hover:bg-violet-500'}`}
+                            >
                               {existing ? 'Update' : 'Save'}
                             </button>
                           </>
                         )}
                       </div>
+                    </div>
+                    {!locked && exactMatch && (
+                      <div className="px-3.5 py-2 rounded-xl bg-rose-950/60 border border-rose-500/50 text-rose-200 text-xs font-semibold flex items-center gap-2">
+                        <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                        <span>
+                          Warning: this song has already been submitted
+                          {exactMatch.seasonId !== selectedSeasonId ? ` (${exactMatch.seasonName}, Round ${exactMatch.roundNumber})` : ''}.
+                        </span>
+                      </div>
+                    )}
+                    {!locked && !exactMatch && titleMatch && (
+                      <div className="px-3.5 py-2 rounded-xl bg-amber-950/50 border border-amber-500/50 text-amber-200 text-xs font-semibold flex items-center gap-2">
+                        <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span>
+                          Warning: a song with that name has already been submitted — this song may have been played before under a different YouTube link
+                          {titleMatch.seasonId !== selectedSeasonId ? ` (${titleMatch.seasonName}, Round ${titleMatch.roundNumber})` : ''}.
+                        </span>
+                      </div>
+                    )}
                     </div>
                   );
                 })}
@@ -1430,7 +1568,19 @@ export default function App() {
                               const vp = resolvePlayer(voterKey);
                               return (
                                 <tr key={voterKey} className="border-t border-[#243047]/60">
-                                  <td className="p-2 font-bold text-slate-200 whitespace-nowrap">{vp.emoji} {vp.name}</td>
+                                  <td
+                                    title={b.manner ? `${vp.name} submitted ${b.manner}` : `${vp.name} submitted their vote`}
+                                    className="p-2 font-bold text-slate-200 whitespace-nowrap cursor-help"
+                                  >
+                                    <span className="relative group inline-flex items-center gap-1">
+                                      {vp.emoji} {vp.name}
+                                      {b.manner && (
+                                        <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute left-full ml-2 px-2.5 py-1 rounded-lg bg-[#0b0f19] border border-violet-500/50 text-[11px] font-medium text-violet-100 whitespace-nowrap shadow-xl z-20">
+                                          {vp.name} submitted {b.manner}
+                                        </span>
+                                      )}
+                                    </span>
+                                  </td>
                                   {getOrderedSongs(r).map(s => {
                                     const raw = b.scores?.[s.id];
                                     const bonus = getMagicBoyBonus(r, voterKey, raw);
