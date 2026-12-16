@@ -4,6 +4,7 @@ import {
   addDoc,
   arrayUnion,
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -97,10 +98,12 @@ export default function App() {
   // Ballots state
   const [draftBallot, setDraftBallot] = useState({});
   const [mySubmittedBallot, setMySubmittedBallot] = useState(null);
+  const [isEditingBallot, setIsEditingBallot] = useState(false);
   const [allRevealedBallots, setAllRevealedBallots] = useState({});
 
   // Modals & form state
   const [showNewSeasonModal, setShowNewSeasonModal] = useState(false);
+  const [pendingDeleteRound, setPendingDeleteRound] = useState(null);
   const [newSeasonName, setNewSeasonName] = useState('2026 Season 4');
   const [newSeasonRounds, setNewSeasonRounds] = useState(11);
 
@@ -178,6 +181,17 @@ export default function App() {
     return ordered;
   }
 
+  // Players who submitted a song in this specific round (fallback to all season players if none)
+  function getRoundParticipants(round) {
+    const songs = round?.songs || [];
+    const seasonPlayers = season?.players || [];
+    if (!songs.length) return seasonPlayers;
+    const matched = seasonPlayers.filter(p =>
+      songs.some(s => (s.playerUid && p.uid && s.playerUid === p.uid) || s.playerId === p.id)
+    );
+    return matched.length ? matched : seasonPlayers;
+  }
+
   // Prompt first-time player in a season to set their name & emoji
   useEffect(() => {
     if (user && season && !myPlayer) {
@@ -208,6 +222,7 @@ export default function App() {
 
   // 4. Load my ballot + revealed ballots
   useEffect(() => {
+    setIsEditingBallot(false);
     if (!user || !selectedSeasonId || !activeRound) return;
     getDoc(doc(db, 'seasons', selectedSeasonId, 'rounds', activeRound.id, 'ballots', user.uid))
       .then((snap) => {
@@ -452,6 +467,20 @@ export default function App() {
     notify(`Added Round ${num}.`, 'success');
   }
 
+  async function handleDeleteRound(round) {
+    if (!season || !isGM || !round) return;
+    try {
+      const ballotSnap = await getDocs(collection(db, 'seasons', season.id, 'rounds', round.id, 'ballots'));
+      await Promise.all(ballotSnap.docs.map(d => deleteDoc(d.ref)));
+      await deleteDoc(doc(db, 'seasons', season.id, 'rounds', round.id));
+      if (activeRoundId === round.id) setActiveRoundId('');
+      setPendingDeleteRound(null);
+      notify(`Deleted Round ${round.number} ("${round.title}"). All points from it have been removed.`, 'info');
+    } catch (err) {
+      setErrorBanner(`Failed to delete round: ${err.message}`);
+    }
+  }
+
   async function handleSubmitBallot() {
     if (!activeRound || !user || !season) return;
     const songs = activeRound.songs || [];
@@ -471,12 +500,27 @@ export default function App() {
       scores: finalScores,
       submittedAt: new Date().toISOString()
     });
-    await updateDoc(doc(db, 'seasons', season.id, 'rounds', activeRound.id), {
-      votedUids: arrayUnion(user.uid)
-    }).catch(() => {});
+    const existingVoted = activeRound.votedUids || [];
+    const nextVotedSet = new Set([...existingVoted, user.uid]);
+    const participants = getRoundParticipants(activeRound);
+    const allParticipantsVoted =
+      participants.length > 0 &&
+      participants.every(p => nextVotedSet.has(p.uid) || nextVotedSet.has(p.id));
+
+    const roundUpdate = allParticipantsVoted
+      ? { votedUids: arrayUnion(user.uid), status: 'REVEALED', autoRevealedAt: new Date().toISOString() }
+      : { votedUids: arrayUnion(user.uid) };
+
+    await updateDoc(doc(db, 'seasons', season.id, 'rounds', activeRound.id), roundUpdate).catch(() => {});
+    const wasResubmit = Boolean(mySubmittedBallot);
     setDraftBallot(finalScores);
     setMySubmittedBallot(finalScores);
-    notify('Ballot submitted and locked in!', 'success');
+    setIsEditingBallot(false);
+    if (allParticipantsVoted) {
+      notify(`All votes are in! Round ${activeRound.number} auto-revealed & winner announced!`, 'success');
+    } else {
+      notify(wasResubmit ? 'Updated ballot saved and locked in!' : 'Ballot submitted and locked in!', 'success');
+    }
   }
 
   async function handleLaunchSuddenDeath() {
@@ -812,13 +856,14 @@ export default function App() {
                 {activeRound.status === 'VOTING' && (() => {
                   const votedSet = new Set(activeRound.votedUids || []);
                   if (mySubmittedBallot) votedSet.add(user.uid);
+                  const participants = getRoundParticipants(activeRound);
                   const hasVoted = (p) => votedSet.has(p.uid) || votedSet.has(p.id);
-                  const votedPlayers = (season.players || []).filter(hasVoted);
-                  const missingVoters = (season.players || []).filter(p => !hasVoted(p));
+                  const votedPlayers = participants.filter(hasVoted);
+                  const missingVoters = participants.filter(p => !hasVoted(p));
                   return (
                     <div className="p-4 rounded-2xl bg-[#111827] border border-[#243047] grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
-                        <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 mb-2">Voted ({votedPlayers.length})</p>
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 mb-2">Voted ({votedPlayers.length}/{participants.length})</p>
                         <div className="flex flex-wrap gap-1.5">
                           {votedPlayers.length ? votedPlayers.map(p => (
                             <span key={p.id} className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-200 text-xs font-semibold">
@@ -834,27 +879,91 @@ export default function App() {
                             <span key={p.id} className="px-2.5 py-1 rounded-lg bg-[#1a2335] border border-[#243047] text-slate-300 text-xs font-semibold">
                               {p.emoji || '🎧'} {p.name}
                             </span>
-                          )) : <span className="text-xs text-emerald-300 font-semibold">All ballots are in! Ready to reveal.</span>}
+                          )) : <span className="text-xs text-emerald-300 font-semibold">All ballots are in!</span>}
                         </div>
                       </div>
                     </div>
                   );
                 })()}
 
-                {mySubmittedBallot ? (
-                  <div className="p-4 rounded-xl bg-emerald-950/40 border border-emerald-500/40 text-sm text-emerald-200 flex items-center gap-2">
-                    <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
-                    <span>You've already submitted your ballot for this round. Your locked scores are shown below.</span>
+                {activeRound.status === 'REVEALED' && (() => {
+                  const stats = computeRoundStats(activeRound, allRevealedBallots[activeRound.id]);
+                  const sd = activeRound.suddenDeath;
+                  return (
+                    <div className="p-5 rounded-2xl bg-gradient-to-r from-emerald-950/60 via-[#111827] to-violet-950/50 border border-emerald-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-start gap-3">
+                        <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center shrink-0">
+                          <Trophy className="w-5 h-5 text-amber-400" />
+                        </div>
+                        <div>
+                          <p className="text-xs font-bold uppercase tracking-wider text-emerald-400">
+                            {activeRound.autoRevealedAt ? 'All Votes Submitted — Round Auto-Revealed!' : 'Round Complete — Winner Announced'}
+                          </p>
+                          <h3 className="text-base sm:text-lg font-extrabold text-white mt-0.5">
+                            {sd?.status === 'RESOLVED'
+                              ? `${resolvePlayer(sd.winnerId).emoji} ${resolvePlayer(sd.winnerId).name} wins via Sudden Death!`
+                              : stats.isTie
+                                ? `TIE (${stats.maxPts} pts): ${stats.winningSongs.map(s => `${resolvePlayer(s.playerId).emoji} ${resolvePlayer(s.playerId).name}`).join(' vs ')} — Sudden Death!`
+                                : stats.winningSongs.length === 1
+                                  ? `${resolvePlayer(stats.winningSongs[0].playerId).emoji} ${resolvePlayer(stats.winningSongs[0].playerId).name} wins with "${stats.winningSongs[0].title}" (${stats.maxPts} pts)`
+                                  : 'Results revealed — check the full breakdown below.'}
+                          </h3>
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => setActiveTab('results')}
+                        className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold shrink-0"
+                      >
+                        View Full Matrix &amp; Scoreboard
+                      </button>
+                    </div>
+                  );
+                })()}
+
+                {mySubmittedBallot && !isEditingBallot ? (
+                  <div className="p-4 rounded-xl bg-emerald-950/40 border border-emerald-500/40 text-sm text-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+                      <span>
+                        {activeRound.status === 'REVEALED'
+                          ? 'Round finalized — your submitted ballot is permanently locked.'
+                          : "You've already submitted your ballot for this round. Your locked scores are shown below."}
+                      </span>
+                    </div>
+                    {activeRound.status === 'VOTING' && (
+                      <button
+                        onClick={() => {
+                          setDraftBallot({ ...mySubmittedBallot });
+                          setIsEditingBallot(true);
+                        }}
+                        className="px-3.5 py-1.5 rounded-lg bg-[#1a2335] hover:bg-slate-700 border border-emerald-500/40 text-emerald-200 text-xs font-semibold shrink-0 flex items-center gap-1.5"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" /> Unlock to Change Votes
+                      </button>
+                    )}
                   </div>
                 ) : activeRound.status === 'VOTING' && (
                   <div className="flex flex-wrap items-center justify-between gap-2 p-3.5 rounded-xl bg-[#111827] border border-[#243047]">
-                    <span className="text-xs text-slate-400">5 = 1st • 3 = 2nd • 2 = 3rd • 1 = Others • 0 = Heard Before • X = Own</span>
+                    <span className="text-xs text-slate-400">
+                      {isEditingBallot ? 'Editing unlocked — adjust your scores and click Resubmit Ballot.' : '5 = 1st • 3 = 2nd • 2 = 3rd • 1 = Others • 0 = Heard Before • X = Own'}
+                    </span>
                     <div className="flex gap-2">
+                      {isEditingBallot && (
+                        <button
+                          onClick={() => {
+                            setDraftBallot({ ...mySubmittedBallot });
+                            setIsEditingBallot(false);
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-[#1a2335] border border-[#243047] text-xs font-semibold text-slate-300"
+                        >
+                          Cancel
+                        </button>
+                      )}
                       <button
                         onClick={() => {
                           const next = { ...draftBallot };
                           (activeRound.songs || []).forEach(s => {
-                            if (next[s.id] === undefined) next[s.id] = (s.playerUid === user.uid || s.playerId === myPlayer?.id) ? 'X' : 1;
+                            if (next[s.id] === undefined) next[s.id] = isOwnSong(s) ? 'X' : 1;
                           });
                           setDraftBallot(next);
                         }}
@@ -863,7 +972,7 @@ export default function App() {
                         Fill Remaining with 1 pt
                       </button>
                       <button onClick={handleSubmitBallot} className="px-4 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold">
-                        Submit Ballot
+                        {isEditingBallot ? 'Resubmit Ballot' : 'Submit Ballot'}
                       </button>
                     </div>
                   </div>
@@ -936,10 +1045,10 @@ export default function App() {
                 <div className="space-y-2.5">
                   {getOrderedSongs(activeRound).map((song, idx) => {
                     const isOwn = isOwnSong(song);
-                    const score = (mySubmittedBallot || draftBallot)[song.id];
+                    const score = (mySubmittedBallot && !isEditingBallot ? mySubmittedBallot : draftBallot)[song.id];
                     const vid = song.videoId || extractYouTubeId(song.url);
                     const cleanHref = cleanYouTubeUrl(song.url, vid);
-                    const canEdit = activeRound.status === 'VOTING' && !mySubmittedBallot && !isOwn;
+                    const canEdit = activeRound.status === 'VOTING' && (!mySubmittedBallot || isEditingBallot) && !isOwn;
                     const submitter = resolvePlayer(song.playerId || song.playerUid);
                     return (
                       <div key={song.id} className={`p-3.5 rounded-xl bg-[#111827] border ${isOwn ? 'border-violet-500/40' : 'border-[#243047]'} flex flex-col sm:flex-row sm:items-center justify-between gap-3`}>
@@ -1235,7 +1344,14 @@ export default function App() {
                                 <Eye className="w-3.5 h-3.5" /> Reveal
                               </button>
                             )}
-                            {r.status === 'REVEALED' && <span className="text-xs text-emerald-400 font-semibold">Revealed</span>}
+                            {r.status === 'REVEALED' && <span className="text-xs text-emerald-400 font-semibold self-center">Revealed</span>}
+                            <button
+                              onClick={() => setPendingDeleteRound(r)}
+                              title={`Delete Round ${r.number}`}
+                              className="p-1.5 rounded-lg bg-rose-600/15 hover:bg-rose-600/35 text-rose-300 border border-rose-500/30"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
                           </div>
                         </div>
 
@@ -1362,6 +1478,22 @@ export default function App() {
               <button type="submit" className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white">Create Season</button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Delete Round Confirmation Modal (GM Only) */}
+      {pendingDeleteRound && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="max-w-md w-full bg-[#111827] border border-rose-500/40 rounded-2xl p-6 space-y-4 shadow-2xl">
+            <h3 className="text-lg font-extrabold text-white">Delete Round {pendingDeleteRound.number}?</h3>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              This will permanently remove <strong>"{pendingDeleteRound.title}"</strong> along with all of its submissions and ballots. Any points or round wins from this round will immediately disappear from the season scoreboard.
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button onClick={() => setPendingDeleteRound(null)} className="px-4 py-2 rounded-xl bg-[#1a2335] text-xs font-semibold text-slate-300">Cancel</button>
+              <button onClick={() => handleDeleteRound(pendingDeleteRound)} className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-bold text-white">Delete Round Permanently</button>
+            </div>
+          </div>
         </div>
       )}
 

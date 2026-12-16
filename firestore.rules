@@ -26,6 +26,9 @@ service cloud.firestore {
           isSignedIn() && (
             (resource.data.status == 'OPEN' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['songs'])) ||
             (resource.data.status == 'VOTING' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votedUids'])) ||
+            (resource.data.status == 'VOTING' &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votedUids', 'status', 'autoRevealedAt']) &&
+              request.resource.data.status == 'REVEALED') ||
             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['suddenDeath'])
           )
         );
@@ -39,6 +42,7 @@ service cloud.firestore {
           allow create, update: if isSignedIn() &&
             request.auth.uid == voterUid &&
             get(/databases/$(database)/documents/seasons/$(seasonId)/rounds/$(roundId)).data.status == 'VOTING';
+          allow delete: if isSeasonGM(seasonId);
         }
       }
     }
