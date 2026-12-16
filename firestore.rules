@@ -9,8 +9,6 @@ service cloud.firestore {
 
     match /seasons/{seasonId} {
       allow read: if isSignedIn();
-      // Creating a season requires setting yourself as gamemasterUid;
-      // updating players array is allowed for self-service profile join/edit, other edits GM-only
       allow create: if isSignedIn() && request.resource.data.gamemasterUid == request.auth.uid;
       allow update: if isSignedIn() && (
         resource.data.gamemasterUid == request.auth.uid ||
@@ -21,23 +19,30 @@ service cloud.firestore {
       match /rounds/{roundId} {
         allow read: if isSignedIn();
         allow create, delete: if isSeasonGM(seasonId);
-        // GM can edit anything; players can update songs while OPEN or suddenDeath votes/submissions
+        // GM can edit anything; players can:
+        // - submit songs while OPEN
+        // - record votedUids or auto-lock (VOTING -> LOCKED) when all votes are in
+        // - submit/vote on suddenDeath while TIEBREAKER, or auto-reveal when non-tied votes finish with a clear winner
         allow update: if isSeasonGM(seasonId) || (
           isSignedIn() && (
             (resource.data.status == 'OPEN' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['songs'])) ||
             (resource.data.status == 'VOTING' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votedUids'])) ||
             (resource.data.status == 'VOTING' &&
-              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votedUids', 'status', 'autoRevealedAt']) &&
-              request.resource.data.status == 'REVEALED') ||
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['suddenDeath'])
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votedUids', 'status', 'allVotedAt']) &&
+              request.resource.data.status == 'LOCKED') ||
+            (resource.data.status == 'TIEBREAKER' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['suddenDeath'])) ||
+            (resource.data.status == 'TIEBREAKER' &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['suddenDeath', 'status', 'autoRevealedAt']) &&
+              request.resource.data.status == 'REVEALED')
           )
         );
 
-        // Ballots stay hidden from other players until status == 'REVEALED'
+        // Ballots stay hidden from players until REVEALED; GM can inspect during LOCKED/TIEBREAKER to check for ties
         match /ballots/{voterUid} {
           allow read: if isSignedIn() && (
             request.auth.uid == voterUid ||
-            get(/databases/$(database)/documents/seasons/$(seasonId)/rounds/$(roundId)).data.status == 'REVEALED'
+            get(/databases/$(database)/documents/seasons/$(seasonId)/rounds/$(roundId)).data.status == 'REVEALED' ||
+            (isSeasonGM(seasonId) && get(/databases/$(database)/documents/seasons/$(seasonId)/rounds/$(roundId)).data.status in ['LOCKED', 'TIEBREAKER'])
           );
           allow create, update: if isSignedIn() &&
             request.auth.uid == voterUid &&

@@ -100,6 +100,7 @@ export default function App() {
   const [mySubmittedBallot, setMySubmittedBallot] = useState(null);
   const [isEditingBallot, setIsEditingBallot] = useState(false);
   const [allRevealedBallots, setAllRevealedBallots] = useState({});
+  const [gmLockedBallots, setGmLockedBallots] = useState({});
 
   // Modals & form state
   const [showNewSeasonModal, setShowNewSeasonModal] = useState(false);
@@ -262,7 +263,32 @@ export default function App() {
       entries.forEach(([id, map]) => { next[id] = map; });
       setAllRevealedBallots(next);
     });
-  }, [user, selectedSeasonId, rounds]);
+
+    if (isGM) {
+      const locked = rounds.filter(r => r.status === 'LOCKED');
+      Promise.all(
+        locked.map(async (r) => {
+          try {
+            const snap = await getDocs(collection(db, 'seasons', selectedSeasonId, 'rounds', r.id, 'ballots'));
+            const map = {};
+            snap.docs.forEach(d => {
+              const data = d.data();
+              map[data.voterPlayerId || d.id] = data;
+            });
+            return [r.id, map];
+          } catch {
+            return [r.id, {}];
+          }
+        })
+      ).then((entries) => {
+        const next = {};
+        entries.forEach(([id, map]) => { next[id] = map; });
+        setGmLockedBallots(next);
+      });
+    } else {
+      setGmLockedBallots({});
+    }
+  }, [user, selectedSeasonId, rounds, isGM]);
 
   // =========================================================================
   // ACTIONS
@@ -508,7 +534,7 @@ export default function App() {
       participants.every(p => nextVotedSet.has(p.uid) || nextVotedSet.has(p.id));
 
     const roundUpdate = allParticipantsVoted
-      ? { votedUids: arrayUnion(user.uid), status: 'REVEALED', autoRevealedAt: new Date().toISOString() }
+      ? { votedUids: arrayUnion(user.uid), status: 'LOCKED', allVotedAt: new Date().toISOString() }
       : { votedUids: arrayUnion(user.uid) };
 
     await updateDoc(doc(db, 'seasons', season.id, 'rounds', activeRound.id), roundUpdate).catch(() => {});
@@ -517,24 +543,23 @@ export default function App() {
     setMySubmittedBallot(finalScores);
     setIsEditingBallot(false);
     if (allParticipantsVoted) {
-      notify(`All votes are in! Round ${activeRound.number} auto-revealed & winner announced!`, 'success');
+      notify(`All votes are in! Round ${activeRound.number} is now locked for the Gamemaster to check for ties & reveal.`, 'success');
     } else {
       notify(wasResubmit ? 'Updated ballot saved and locked in!' : 'Ballot submitted and locked in!', 'success');
     }
   }
 
-  async function handleLaunchSuddenDeath() {
-    const targetId = sdForm.roundId || activeRound?.id;
-    const p1 = sdForm.p1 || season?.players?.[0]?.id;
-    const p2 = sdForm.p2 || season?.players?.[1]?.id;
-    if (!targetId || !p1 || !p2 || p1 === p2) {
-      notify('Pick a round and two different players.', 'error');
+  async function handleLaunchSuddenDeathForRound(roundId, tiedIds) {
+    const uniqueTied = [...new Set(tiedIds)].filter(Boolean);
+    if (!roundId || uniqueTied.length < 2) {
+      notify('Pick a round and at least two different tied players.', 'error');
       return;
     }
-    await updateDoc(doc(db, 'seasons', season.id, 'rounds', targetId), {
+    await updateDoc(doc(db, 'seasons', season.id, 'rounds', roundId), {
+      status: 'TIEBREAKER',
       suddenDeath: {
-        roundId: targetId,
-        tiedPlayerIds: [p1, p2],
+        roundId,
+        tiedPlayerIds: uniqueTied,
         submissions: {},
         votes: {},
         status: 'SUBMITTING',
@@ -542,9 +567,16 @@ export default function App() {
         arbiterUsed: false
       }
     });
-    setActiveRoundId(targetId);
+    setActiveRoundId(roundId);
     setActiveTab('vote');
-    notify(`Sudden Death attached to round!`, 'success');
+    notify(`Tiebreaker launched! Scores stay hidden until Sudden Death finishes.`, 'success');
+  }
+
+  async function handleLaunchSuddenDeath() {
+    const targetId = sdForm.roundId || activeRound?.id;
+    const p1 = sdForm.p1 || season?.players?.[0]?.id;
+    const p2 = sdForm.p2 || season?.players?.[1]?.id;
+    return handleLaunchSuddenDeathForRound(targetId, [p1, p2]);
   }
 
   async function handleSubmitSdSong(round) {
@@ -553,31 +585,76 @@ export default function App() {
       return;
     }
     const sd = { ...round.suddenDeath };
-    sd.submissions = { ...(sd.submissions || {}), [myPlayer.id]: { title: sdSongInput.title.trim(), url: cleanYouTubeUrl(sdSongInput.url.trim()) } };
-    if (Object.keys(sd.submissions).length >= 2) sd.status = 'VOTING';
+    const vid = extractYouTubeId(sdSongInput.url.trim());
+    if (!vid) { notify('Please paste a valid YouTube or YouTube Music URL.', 'error'); return; }
+    sd.submissions = {
+      ...(sd.submissions || {}),
+      [myPlayer.id]: { title: sdSongInput.title.trim(), url: cleanYouTubeUrl(sdSongInput.url.trim(), vid), videoId: vid }
+    };
+    if (Object.keys(sd.submissions).length >= (sd.tiedPlayerIds || []).length) {
+      sd.status = 'VOTING';
+    }
     await updateDoc(doc(db, 'seasons', season.id, 'rounds', round.id), { suddenDeath: sd });
     setSdSongInput({ title: '', url: '' });
-    notify('Sudden Death song saved!', 'success');
+    notify(sd.status === 'VOTING' ? 'All tiebreaker songs are in! Sudden Death voting is now open.' : 'Sudden Death song saved!', 'success');
   }
 
   async function handleVoteSd(round, pickPlayerId) {
     if (!myPlayer) return;
     const sd = { ...round.suddenDeath };
     sd.votes = { ...(sd.votes || {}), [myPlayer.id]: pickPlayerId };
+
+    // Check if all non-tied round participants have now voted in Sudden Death
+    const participants = getRoundParticipants(round);
+    const eligibleVoters = participants.filter(p => !sd.tiedPlayerIds.includes(p.id) && !sd.tiedPlayerIds.includes(p.uid));
+    const allSdVoted = eligibleVoters.length > 0 && eligibleVoters.every(p => Boolean(sd.votes[p.id]));
+
+    if (allSdVoted) {
+      const counts = {};
+      sd.tiedPlayerIds.forEach(id => { counts[id] = 0; });
+      Object.values(sd.votes).forEach(pid => { if (counts[pid] !== undefined) counts[pid] += 1; });
+      const maxV = Math.max(...Object.values(counts));
+      const winners = sd.tiedPlayerIds.filter(id => counts[id] === maxV);
+      if (winners.length === 1) {
+        sd.winnerId = winners[0];
+        sd.arbiterUsed = false;
+        sd.status = 'RESOLVED';
+        await updateDoc(doc(db, 'seasons', season.id, 'rounds', round.id), {
+          suddenDeath: sd,
+          status: 'REVEALED',
+          autoRevealedAt: new Date().toISOString()
+        });
+        notify(`Tiebreaker complete! ${resolvePlayer(sd.winnerId).name} wins Round ${round.number} — full scores revealed!`, 'success');
+        return;
+      } else {
+        sd.status = 'ARBITER_NEEDED';
+      }
+    }
+
     await updateDoc(doc(db, 'seasons', season.id, 'rounds', round.id), { suddenDeath: sd });
-    notify('Sudden Death vote recorded!', 'success');
+    notify(sd.status === 'ARBITER_NEEDED' ? 'Sudden Death tied! Waiting on Gamemaster to record Neutral Arbiter decision.' : 'Sudden Death vote recorded!', 'success');
   }
 
-  async function handleResolveSd(round) {
+  async function handleResolveSd(round, forcedWinnerId = null, arbiterUsed = false) {
     const sd = { ...round.suddenDeath };
-    const [p1, p2] = sd.tiedPlayerIds;
-    const v1 = Object.values(sd.votes || {}).filter(v => v === p1).length;
-    const v2 = Object.values(sd.votes || {}).filter(v => v === p2).length;
-    sd.winnerId = v2 > v1 ? p2 : p1;
-    sd.arbiterUsed = v1 === v2;
+    if (forcedWinnerId) {
+      sd.winnerId = forcedWinnerId;
+      sd.arbiterUsed = arbiterUsed;
+    } else {
+      const counts = {};
+      sd.tiedPlayerIds.forEach(id => { counts[id] = 0; });
+      Object.values(sd.votes || {}).forEach(pid => { if (counts[pid] !== undefined) counts[pid] += 1; });
+      const maxV = Math.max(...Object.values(counts));
+      const winners = sd.tiedPlayerIds.filter(id => counts[id] === maxV);
+      sd.winnerId = winners[0];
+      sd.arbiterUsed = winners.length > 1;
+    }
     sd.status = 'RESOLVED';
-    await updateDoc(doc(db, 'seasons', season.id, 'rounds', round.id), { suddenDeath: sd });
-    notify(`Sudden Death resolved! Winner: ${resolvePlayer(sd.winnerId).name}`, 'success');
+    await updateDoc(doc(db, 'seasons', season.id, 'rounds', round.id), {
+      suddenDeath: sd,
+      status: 'REVEALED'
+    });
+    notify(`Round ${round.number} resolved & revealed! Winner: ${resolvePlayer(sd.winnerId).name}`, 'success');
   }
 
   const seasonStandings = useMemo(() => {
@@ -777,7 +854,7 @@ export default function App() {
                         r.id === activeRound.id ? 'bg-violet-600/20 border-violet-500 text-violet-100' : 'bg-[#111827] border-[#243047] text-slate-400'
                       }`}
                     >
-                      <span className={`w-2 h-2 rounded-full ${r.status === 'VOTING' ? 'bg-emerald-400' : r.status === 'REVEALED' ? 'bg-violet-400' : 'bg-slate-500'}`} />
+                      <span className={`w-2 h-2 rounded-full ${r.status === 'VOTING' ? 'bg-emerald-400' : r.status === 'LOCKED' ? 'bg-amber-400' : r.status === 'TIEBREAKER' ? 'bg-fuchsia-400' : r.status === 'REVEALED' ? 'bg-violet-400' : 'bg-slate-500'}`} />
                       R{r.number}: {r.title}
                       {r.suddenDeath && <span className="text-amber-400">⚡</span>}
                     </button>
@@ -815,43 +892,166 @@ export default function App() {
                   )}
                 </div>
 
-                {/* Sudden Death Card for this Round */}
-                {activeRound.suddenDeath && (
-                  <div className="p-4 rounded-2xl bg-amber-950/30 border border-amber-500/40 space-y-3">
-                    <div className="flex items-center justify-between flex-wrap gap-2">
-                      <span className="font-bold text-sm text-amber-200 flex items-center gap-2">
-                        <Zap className="w-4 h-4 text-amber-400" /> Round {activeRound.number} Sudden Death ({activeRound.suddenDeath.tiedPlayerIds.map(id => resolvePlayer(id).name).join(' vs ')})
-                      </span>
-                      <span className="text-xs font-semibold text-amber-300">{activeRound.suddenDeath.status}</span>
-                    </div>
-                    {activeRound.suddenDeath.status === 'SUBMITTING' && myPlayer && activeRound.suddenDeath.tiedPlayerIds.includes(myPlayer.id) && (
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                        <input value={sdSongInput.title} onChange={e => setSdSongInput(p => ({ ...p, title: e.target.value }))} placeholder="Song Title" className="px-3 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs" />
-                        <input value={sdSongInput.url} onChange={e => setSdSongInput(p => ({ ...p, url: e.target.value }))} placeholder="YouTube URL" className="px-3 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs" />
-                        <button onClick={() => handleSubmitSdSong(activeRound)} className="px-3 py-2 rounded-xl bg-amber-500 text-amber-950 font-bold text-xs">Submit Tiebreaker Song</button>
+                {/* LOCKED State Banner (All votes in — GM checks for ties while scores stay hidden) */}
+                {activeRound.status === 'LOCKED' && (() => {
+                  const lockedStats = isGM ? computeRoundStats(activeRound, gmLockedBallots[activeRound.id]) : null;
+                  const tiedIds = lockedStats ? lockedStats.winningSongs.map(s => s.playerId || s.playerUid) : [];
+                  return (
+                    <div className="p-5 rounded-2xl bg-amber-950/30 border border-amber-500/40 space-y-3">
+                      <div className="flex items-start gap-3">
+                        <Lock className="w-5 h-5 text-amber-400 mt-0.5 shrink-0" />
+                        <div className="flex-1">
+                          <p className="font-bold text-sm text-amber-200">All Votes Are In — Voting Locked!</p>
+                          <p className="text-xs text-amber-200/80 mt-0.5">
+                            {isGM
+                              ? 'Scores are still hidden from players. Review the tie check below to either reveal results or launch a Sudden Death tiebreaker.'
+                              : 'Scores stay hidden while the Gamemaster checks for ties and reveals results.'}
+                          </p>
+                        </div>
                       </div>
-                    )}
-                    {activeRound.suddenDeath.status === 'VOTING' && myPlayer && !activeRound.suddenDeath.tiedPlayerIds.includes(myPlayer.id) && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        {activeRound.suddenDeath.tiedPlayerIds.map(pid => {
-                          const sub = activeRound.suddenDeath.submissions?.[pid];
-                          const picked = activeRound.suddenDeath.votes?.[myPlayer.id] === pid;
-                          return (
-                            <div key={pid} className="p-3 rounded-xl bg-[#0b0f19] border border-[#243047] flex items-center justify-between gap-2">
-                              <a href={cleanYouTubeUrl(sub?.url)} target="_blank" rel="noreferrer" className="text-xs font-semibold text-white hover:underline truncate">{sub?.title}</a>
-                              <button onClick={() => handleVoteSd(activeRound, pid)} className={`px-3 py-1.5 rounded-lg text-xs font-bold ${picked ? 'bg-amber-500 text-amber-950' : 'bg-violet-600 text-white'}`}>
-                                {picked ? 'Voted' : 'Vote'}
+                      {isGM && lockedStats && (
+                        <div className="pt-3 border-t border-amber-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          {lockedStats.isTie ? (
+                            <>
+                              <p className="text-xs font-bold text-amber-300">
+                                ⚠️ TIE DETECTED ({lockedStats.maxPts} pts): {tiedIds.map(id => `${resolvePlayer(id).emoji} ${resolvePlayer(id).name}`).join(' vs ')}
+                              </p>
+                              <div className="flex flex-wrap gap-2">
+                                <button
+                                  onClick={() => handleLaunchSuddenDeathForRound(activeRound.id, tiedIds)}
+                                  className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-amber-950 text-xs font-bold flex items-center gap-1.5"
+                                >
+                                  <Zap className="w-3.5 h-3.5" /> Launch Tiebreaker (Keep Scores Hidden)
+                                </button>
+                                <button
+                                  onClick={() => handleRevealRound(activeRound)}
+                                  className="px-3 py-2 rounded-xl bg-[#1a2335] border border-[#243047] text-slate-300 text-xs font-semibold"
+                                >
+                                  Reveal Anyway
+                                </button>
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <p className="text-xs font-bold text-emerald-300">
+                                ✅ No tie! Clear Winner: {lockedStats.winningSongs[0] ? `${resolvePlayer(lockedStats.winningSongs[0].playerId).emoji} ${resolvePlayer(lockedStats.winningSongs[0].playerId).name} ("${lockedStats.winningSongs[0].title}" — ${lockedStats.maxPts} pts)` : 'Ready to reveal'}
+                              </p>
+                              <button
+                                onClick={() => handleRevealRound(activeRound)}
+                                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 shrink-0"
+                              >
+                                <Eye className="w-3.5 h-3.5" /> Reveal Results &amp; Announce Winner
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {/* Sudden Death / Tiebreaker Card (Scores remain hidden while status === 'TIEBREAKER') */}
+                {activeRound.suddenDeath && (() => {
+                  const sd = activeRound.suddenDeath;
+                  const isTied = myPlayer && (sd.tiedPlayerIds.includes(myPlayer.id) || sd.tiedPlayerIds.includes(myPlayer.uid));
+                  const participants = getRoundParticipants(activeRound);
+                  const eligibleVoters = participants.filter(p => !sd.tiedPlayerIds.includes(p.id) && !sd.tiedPlayerIds.includes(p.uid));
+                  const sdVotedPlayers = eligibleVoters.filter(p => Boolean(sd.votes?.[p.id]));
+                  const sdMissingVoters = eligibleVoters.filter(p => !sd.votes?.[p.id]);
+                  return (
+                    <div className="p-5 rounded-2xl bg-fuchsia-950/30 border border-fuchsia-500/40 space-y-3">
+                      <div className="flex items-center justify-between flex-wrap gap-2">
+                        <div>
+                          <span className="font-bold text-sm text-fuchsia-200 flex items-center gap-2">
+                            <Zap className="w-4 h-4 text-amber-400" /> Round {activeRound.number} Tiebreaker: {sd.tiedPlayerIds.map(id => `${resolvePlayer(id).emoji} ${resolvePlayer(id).name}`).join(' vs ')}
+                          </span>
+                          {activeRound.status === 'TIEBREAKER' && (
+                            <p className="text-xs text-fuchsia-200/75 mt-0.5">There is a tie in this round! Regular scores stay hidden until Sudden Death is decided.</p>
+                          )}
+                        </div>
+                        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-fuchsia-500/20 text-fuchsia-200 border border-fuchsia-500/35">{sd.status}</span>
+                      </div>
+
+                      {sd.status === 'SUBMITTING' && (
+                        isTied ? (
+                          <div className="space-y-2">
+                            <p className="text-xs font-semibold text-amber-300">You are tied! Submit one unrestricted Sudden Death song below ({Object.keys(sd.submissions || {}).length}/{sd.tiedPlayerIds.length} submitted):</p>
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                              <input value={sdSongInput.title} onChange={e => setSdSongInput(p => ({ ...p, title: e.target.value }))} placeholder="Song Title" className="px-3 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs text-white" />
+                              <input value={sdSongInput.url} onChange={e => setSdSongInput(p => ({ ...p, url: e.target.value }))} placeholder="YouTube URL" className="px-3 py-2 rounded-xl bg-[#0b0f19] border border-[#243047] text-xs text-white" />
+                              <button onClick={() => handleSubmitSdSong(activeRound)} className="px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-amber-950 font-bold text-xs">
+                                {sd.submissions?.[myPlayer.id] ? 'Update Tiebreaker Song' : 'Submit Tiebreaker Song'}
                               </button>
                             </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                    {activeRound.suddenDeath.status === 'RESOLVED' && (
-                      <p className="text-sm font-bold text-emerald-300">🏆 Sudden Death Winner: {resolvePlayer(activeRound.suddenDeath.winnerId).emoji} {resolvePlayer(activeRound.suddenDeath.winnerId).name}</p>
-                    )}
-                  </div>
-                )}
+                          </div>
+                        ) : (
+                          <p className="text-xs text-slate-300">
+                            Waiting on tied players to submit their Sudden Death songs ({Object.keys(sd.submissions || {}).length}/{sd.tiedPlayerIds.length} received). Voting will open automatically once all tied songs are in.
+                          </p>
+                        )
+                      )}
+
+                      {sd.status === 'VOTING' && (
+                        <div className="space-y-3">
+                          {isTied ? (
+                            <p className="text-xs text-amber-200">Tied players do not vote in Sudden Death. Waiting on non-tied players ({sdVotedPlayers.length}/{eligibleVoters.length} voted).</p>
+                          ) : (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              {sd.tiedPlayerIds.map((pid, idx) => {
+                                const sub = sd.submissions?.[pid];
+                                const picked = sd.votes?.[myPlayer?.id] === pid;
+                                const cleanUrl = cleanYouTubeUrl(sub?.url, sub?.videoId);
+                                return (
+                                  <div key={pid} className={`p-3 rounded-xl bg-[#0b0f19] border ${picked ? 'border-amber-400' : 'border-[#243047]'} flex items-center justify-between gap-2`}>
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                      {sub?.videoId && (
+                                        <a href={cleanUrl} target="_blank" rel="noreferrer" className="w-12 h-8 rounded overflow-hidden shrink-0 block">
+                                          <img src={`https://i.ytimg.com/vi/${sub.videoId}/hqdefault.jpg`} alt={sub.title} className="w-full h-full object-cover" />
+                                        </a>
+                                      )}
+                                      <div className="min-w-0">
+                                        <p className="text-[10px] text-slate-400 uppercase font-bold">Contender {idx + 1}</p>
+                                        <a href={cleanUrl} target="_blank" rel="noreferrer" className="text-xs font-semibold text-white hover:underline truncate block">{sub?.title}</a>
+                                      </div>
+                                    </div>
+                                    <button onClick={() => handleVoteSd(activeRound, pid)} className={`px-3 py-1.5 rounded-lg text-xs font-bold shrink-0 ${picked ? 'bg-amber-500 text-amber-950' : 'bg-violet-600 hover:bg-violet-500 text-white'}`}>
+                                      {picked ? 'Voted' : 'Vote'}
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                          <p className="text-[11px] text-slate-400">
+                            Tiebreaker votes: <strong className="text-emerald-300">{sdVotedPlayers.length}/{eligibleVoters.length}</strong>
+                            {sdMissingVoters.length > 0 ? ` • Waiting on: ${sdMissingVoters.map(p => p.name).join(', ')}` : ''}
+                          </p>
+                        </div>
+                      )}
+
+                      {sd.status === 'ARBITER_NEEDED' && (
+                        <div className="p-3 rounded-xl bg-amber-950/50 border border-amber-500/40 space-y-2">
+                          <p className="text-xs font-bold text-amber-200">Sudden Death itself tied! Neutral Arbiter decision required.</p>
+                          {isGM && (
+                            <div className="flex flex-wrap gap-2">
+                              {sd.tiedPlayerIds.map(pid => (
+                                <button key={pid} onClick={() => handleResolveSd(activeRound, pid, true)} className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-amber-950 text-xs font-bold">
+                                  Arbiter Picks {resolvePlayer(pid).name} &amp; Reveal
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {sd.status === 'RESOLVED' && (
+                        <p className="text-sm font-bold text-emerald-300">
+                          🏆 Sudden Death Winner: {resolvePlayer(sd.winnerId).emoji} {resolvePlayer(sd.winnerId).name}{sd.arbiterUsed ? ' (Neutral Arbiter Decision)' : ''}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {activeRound.status === 'VOTING' && (() => {
                   const votedSet = new Set(activeRound.votedUids || []);
@@ -1340,8 +1540,13 @@ export default function App() {
                               </>
                             )}
                             {r.status === 'VOTING' && (
-                              <button onClick={() => handleRevealRound(r)} className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold flex items-center gap-1">
-                                <Eye className="w-3.5 h-3.5" /> Reveal
+                              <button onClick={() => handleUpdateRoundField(r, { status: 'LOCKED', allVotedAt: new Date().toISOString() }).then(() => { setActiveRoundId(r.id); setActiveTab('vote'); notify('Voting locked — check for ties before revealing!', 'info'); })} className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-amber-950 text-xs font-bold flex items-center gap-1">
+                                <Lock className="w-3.5 h-3.5" /> Lock &amp; Check Ties
+                              </button>
+                            )}
+                            {(r.status === 'LOCKED' || r.status === 'TIEBREAKER') && (
+                              <button onClick={() => { setActiveRoundId(r.id); setActiveTab('vote'); }} className="px-3 py-1.5 rounded-lg bg-fuchsia-600 hover:bg-fuchsia-500 text-white text-xs font-semibold flex items-center gap-1">
+                                <Eye className="w-3.5 h-3.5" /> {r.status === 'LOCKED' ? 'Review & Reveal' : 'Manage Tiebreaker'}
                               </button>
                             )}
                             {r.status === 'REVEALED' && <span className="text-xs text-emerald-400 font-semibold self-center">Revealed</span>}
